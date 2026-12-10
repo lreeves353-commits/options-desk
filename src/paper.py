@@ -90,7 +90,12 @@ def run_paper_once(
             )
         )
 
-    lookback = max(strategy_cfg.lookback_days, strategy_cfg.midas_lookback) + 5
+    lookback = max(
+        strategy_cfg.min_history_bars(),
+        strategy_cfg.lookback_days,
+        strategy_cfg.midas_lookback,
+        strategy_cfg.ma_slow,
+    ) + 5
     panel, volumes = latest_market(symbols, lookback)
     if panel.empty:
         raise RuntimeError("Could not fetch market data for paper trading")
@@ -119,11 +124,7 @@ def run_paper_once(
     # Build a mini panel for signal generation (need history).
     hist_panel = panel.dropna(how="any")
     hist_vol = volumes.reindex(hist_panel.index).fillna(0.0)
-    min_bars = (
-        strategy_cfg.midas_lookback
-        if (strategy_cfg.name or "").lower() == "midas"
-        else strategy_cfg.lookback_days
-    )
+    min_bars = strategy_cfg.min_history_bars()
     if len(hist_panel) > min_bars:
         for signal in strat.generate_signals(
             hist_panel, hist_panel.index[-1], held, volumes=hist_vol

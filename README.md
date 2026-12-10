@@ -4,10 +4,19 @@ Defined-risk **call and put debit spreads** on liquid names, sized with fixed ri
 
 ## Strategy
 
-1. Rank tickers by 20-day momentum (or MIDAS support/resistance).
-2. Bullish → buy ~0.55Δ / sell ~0.30Δ **call** spread; bearish → same deltas as a **put** debit spread (~30 DTE).
-3. Risk ≤ 5% of equity per trade, ≤ 20% open debit risk.
-4. Exit at +50% / −50% of debit paid, or inside 7 DTE.
+Pick a mode in the dashboard dropdown. Every mode still uses defined-risk **call/put debit spreads**:
+
+| Mode | Idea |
+|------|------|
+| Momentum | ±20-day return threshold |
+| MIDAS | Support bounce / resistance reject |
+| Trend | 50/200 moving-average stack |
+| Mean reversion | RSI + Bollinger extremes |
+| Pairs | Relative winner call / loser put in-sector |
+| Volatility | Realized-vol expansion + direction |
+| Quant momentum | Rank universe; long strongest / short weakest |
+
+Risk ≤ 5% of equity per trade, ≤ 20% open debit risk. Exit at +50% / −50% of debit paid, or inside 7 DTE.
 
 This is an educational paper system, not a path to 100× returns.
 

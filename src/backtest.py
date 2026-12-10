@@ -58,7 +58,12 @@ def run_backtest(
     strategy_cfg: StrategyConfig,
     rebalance_every_n_days: int = 1,
 ) -> BacktestResult:
-    histories = load_universe(symbols, start, end)
+    # Fetch extra history so long lookbacks (e.g. 200-day MA) are warm at `start`.
+    warm_days = max(strategy_cfg.min_history_bars() * 2, 420)
+    fetch_start = (pd.Timestamp(start) - pd.Timedelta(days=warm_days)).strftime("%Y-%m-%d")
+    trade_start = pd.Timestamp(start)
+
+    histories = load_universe(symbols, fetch_start, end)
     panel = aligned_close_panel(histories)
     volumes = aligned_volume_panel(histories).reindex(panel.index).fillna(0.0)
     if panel.empty:
@@ -71,16 +76,19 @@ def run_backtest(
     dates = list(panel.index)
     for i, ts in enumerate(dates):
         asof: date = ts.date()
-        # Mark / exit open positions first.
-        for pos in list(strat.open_positions):
-            spot = float(panel.loc[ts, pos.underlying])
-            closed = strat.maybe_exit(pos, spot, asof)
-            if closed:
-                # Receive close credit (can be negative if worthless / underwater).
-                cash += pos.exit_credit * 100.0 * pos.contracts
+        trading = ts >= trade_start
 
-        # Open new positions on rebalance days.
-        if i % max(rebalance_every_n_days, 1) == 0:
+        # Mark / exit open positions first (only once the sim window starts).
+        if trading:
+            for pos in list(strat.open_positions):
+                spot = float(panel.loc[ts, pos.underlying])
+                closed = strat.maybe_exit(pos, spot, asof)
+                if closed:
+                    # Receive close credit (can be negative if worthless / underwater).
+                    cash += pos.exit_credit * 100.0 * pos.contracts
+
+        # Open new positions on rebalance days inside the requested window.
+        if trading and i % max(rebalance_every_n_days, 1) == 0:
             held = {p.underlying for p in strat.open_positions}
             # Equity for sizing = cash + MTM of open spreads.
             mtm = 0.0
@@ -109,11 +117,17 @@ def run_backtest(
                 cash -= cost
                 held.add(pos.underlying)
 
+        if not trading:
+            continue
+
         mtm = 0.0
         for pos in strat.open_positions:
             spot = float(panel.loc[ts, pos.underlying])
             mtm += strat.mark_spread(pos, spot, asof) * 100.0 * pos.contracts
         equity_rows.append((ts, cash + mtm, cash, len(strat.open_positions)))
+
+    if not equity_rows:
+        raise ValueError("No trading days in the selected window after warm-up")
 
     # Force-close anything still open on last day.
     last_ts = dates[-1]

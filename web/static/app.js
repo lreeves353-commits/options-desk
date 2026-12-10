@@ -180,6 +180,16 @@ async function refresh() {
   renderFacts(data);
 
   const sel = document.getElementById("sim-strategy");
+  if (sel && Array.isArray(bot.strategy_choices) && bot.strategy_choices.length) {
+    const current = sel.value;
+    const ids = new Set(bot.strategy_choices.map((c) => c.id));
+    if ([...sel.options].some((o) => !ids.has(o.value)) || sel.options.length !== bot.strategy_choices.length) {
+      sel.innerHTML = bot.strategy_choices
+        .map((c) => `<option value="${c.id}">${c.label}</option>`)
+        .join("");
+      if (ids.has(current)) sel.value = current;
+    }
+  }
   if (sel && bot.name && [...sel.options].some((o) => o.value === bot.name)) {
     sel.value = bot.name;
   }

@@ -44,7 +44,10 @@ runtime: dict[str, Any] = {
 class BacktestRequest(BaseModel):
     start: str | None = Field(default=None, description="YYYY-MM-DD")
     end: str | None = Field(default=None, description="YYYY-MM-DD")
-    strategy: str | None = Field(default=None, description="momentum | midas")
+    strategy: str | None = Field(
+        default=None,
+        description="momentum | midas | trend | mean_reversion | pairs | volatility | quant_momentum",
+    )
     seed_chart: bool = Field(
         default=True,
         description="Replace the monitor equity chart with this simulation",
@@ -83,6 +86,20 @@ def strategy_from_config(cfg: dict, override: str | None = None) -> StrategyConf
         momentum_threshold=s["momentum_threshold"],
         midas_lookback=int(s.get("midas_lookback", 60)),
         midas_touch_pct=float(s.get("midas_touch_pct", 0.015)),
+        ma_fast=int(s.get("ma_fast", 50)),
+        ma_slow=int(s.get("ma_slow", 200)),
+        rsi_period=int(s.get("rsi_period", 14)),
+        rsi_oversold=float(s.get("rsi_oversold", 30)),
+        rsi_overbought=float(s.get("rsi_overbought", 70)),
+        bb_period=int(s.get("bb_period", 20)),
+        bb_std=float(s.get("bb_std", 2.0)),
+        pairs_lookback=int(s.get("pairs_lookback", 20)),
+        pairs_min_spread=float(s.get("pairs_min_spread", 0.05)),
+        vol_short=int(s.get("vol_short", 10)),
+        vol_long=int(s.get("vol_long", 60)),
+        vol_ratio_threshold=float(s.get("vol_ratio_threshold", 1.4)),
+        quant_lookback=int(s.get("quant_lookback", 60)),
+        quant_top_frac=float(s.get("quant_top_frac", 0.3)),
         dte_target=s["dte_target"],
         long_delta=s["long_delta"],
         short_delta=s["short_delta"],

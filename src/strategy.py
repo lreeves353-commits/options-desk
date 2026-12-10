@@ -10,12 +10,23 @@ import pandas as pd
 
 from .midas import midas_resistance_reject_score, midas_support_bounce_score
 from .options_pricing import make_quote, strike_for_delta
+from .signals import (
+    mean_reversion_biases,
+    pairs_signals,
+    quant_momentum_signals,
+    trend_biases,
+    volatility_biases,
+)
 
 STRATEGY_CHOICES = (
     ("momentum", "Momentum call + put spreads"),
     ("midas", "MIDAS call + put spreads"),
+    ("trend", "Trend following (50/200 MA)"),
+    ("mean_reversion", "Mean reversion (RSI + Bollinger)"),
+    ("pairs", "Market neutral / pairs"),
+    ("volatility", "Volatility expansion"),
+    ("quant_momentum", "Quantitative momentum"),
 )
-
 
 @dataclass
 class SpreadLeg:
@@ -60,11 +71,25 @@ class Signal:
 
 @dataclass
 class StrategyConfig:
-    name: str = "momentum"  # momentum | midas
+    name: str = "momentum"
     lookback_days: int = 20
     momentum_threshold: float = 0.03
     midas_lookback: int = 60
     midas_touch_pct: float = 0.015
+    ma_fast: int = 50
+    ma_slow: int = 200
+    rsi_period: int = 14
+    rsi_oversold: float = 30.0
+    rsi_overbought: float = 70.0
+    bb_period: int = 20
+    bb_std: float = 2.0
+    pairs_lookback: int = 20
+    pairs_min_spread: float = 0.05
+    vol_short: int = 10
+    vol_long: int = 60
+    vol_ratio_threshold: float = 1.4
+    quant_lookback: int = 60
+    quant_top_frac: float = 0.3
     dte_target: int = 30
     long_delta: float = 0.55
     short_delta: float = 0.30
@@ -77,6 +102,22 @@ class StrategyConfig:
     iv_annual: float = 0.28
     bid_ask_spread_pct: float = 0.04
     risk_free_rate: float = 0.045
+
+    def min_history_bars(self) -> int:
+        mode = (self.name or "momentum").lower()
+        if mode == "trend":
+            return self.ma_slow + 5
+        if mode == "mean_reversion":
+            return max(self.rsi_period, self.bb_period) + 5
+        if mode == "pairs":
+            return self.pairs_lookback + 5
+        if mode == "volatility":
+            return self.vol_long + 10
+        if mode == "quant_momentum":
+            return self.quant_lookback + 5
+        if mode == "midas":
+            return self.midas_lookback + 5
+        return self.lookback_days + 5
 
 
 class MomentumBullCallSpread:
@@ -112,17 +153,18 @@ class MomentumBullCallSpread:
         """Return list of (spread_type, score) candidates for a symbol."""
         mode = (self.cfg.name or "momentum").lower()
         out: list[tuple[str, float]] = []
+        closes = panel[symbol]
 
         if mode == "midas":
             if volumes is None or symbol not in volumes.columns:
                 return out
-            closes = panel[symbol].loc[:asof].dropna()
-            vols = volumes[symbol].reindex(closes.index).fillna(0.0)
+            hist = closes.loc[:asof].dropna()
+            vols = volumes[symbol].reindex(hist.index).fillna(0.0)
             bull = midas_support_bounce_score(
-                closes, vols, self.cfg.midas_lookback, self.cfg.midas_touch_pct
+                hist, vols, self.cfg.midas_lookback, self.cfg.midas_touch_pct
             )
             bear = midas_resistance_reject_score(
-                closes, vols, self.cfg.midas_lookback, self.cfg.midas_touch_pct
+                hist, vols, self.cfg.midas_lookback, self.cfg.midas_touch_pct
             )
             if bull is not None:
                 out.append(("call", bull))
@@ -130,7 +172,31 @@ class MomentumBullCallSpread:
                 out.append(("put", bear))
             return out
 
-        mom = self.momentum(panel[symbol], asof)
+        if mode == "trend":
+            return trend_biases(closes, asof, self.cfg.ma_fast, self.cfg.ma_slow)
+
+        if mode == "mean_reversion":
+            return mean_reversion_biases(
+                closes,
+                asof,
+                self.cfg.rsi_period,
+                self.cfg.rsi_oversold,
+                self.cfg.rsi_overbought,
+                self.cfg.bb_period,
+                self.cfg.bb_std,
+            )
+
+        if mode == "volatility":
+            return volatility_biases(
+                closes,
+                asof,
+                self.cfg.vol_short,
+                self.cfg.vol_long,
+                self.cfg.vol_ratio_threshold,
+            )
+
+        # Default: classic momentum threshold
+        mom = self.momentum(closes, asof)
         if mom is None:
             return out
         if mom >= self.cfg.momentum_threshold:
@@ -170,7 +236,6 @@ class MomentumBullCallSpread:
             if short_k <= long_k:
                 short_k = long_k + step
         else:
-            # Bear put: long higher strike, short lower strike
             if long_k <= short_k:
                 long_k = short_k + step
 
@@ -217,18 +282,55 @@ class MomentumBullCallSpread:
         held: set[str],
         volumes: pd.DataFrame | None = None,
     ) -> list[Signal]:
+        mode = (self.cfg.name or "momentum").lower()
         signals: list[Signal] = []
+
+        # Cross-sectional strategies: emit ranked (symbol, type, score) triples.
+        if mode in {"pairs", "quant_momentum"}:
+            if mode == "pairs":
+                triples = pairs_signals(
+                    panel,
+                    asof,
+                    held,
+                    self.cfg.pairs_lookback,
+                    self.cfg.pairs_min_spread,
+                )
+            else:
+                triples = quant_momentum_signals(
+                    panel,
+                    asof,
+                    held,
+                    self.cfg.quant_lookback,
+                    self.cfg.quant_top_frac,
+                )
+            triples.sort(key=lambda x: x[2], reverse=True)
+            seen: set[str] = set()
+            for symbol, spread_type, score in triples:
+                if symbol in held or symbol in seen or symbol not in panel.columns:
+                    continue
+                spot = float(panel.loc[asof, symbol])
+                if not (spot > 0):
+                    continue
+                sig = self._build_debit_spread(symbol, spot, spread_type, score)
+                if sig is not None:
+                    signals.append(sig)
+                    seen.add(symbol)
+            signals.sort(key=lambda s: s.momentum, reverse=True)
+            return signals
+
         for symbol in panel.columns:
             if symbol in held:
                 continue
             spot = float(panel.loc[asof, symbol])
+            if not (spot > 0):
+                continue
             candidates = self._biases(symbol, panel, asof, volumes)
             candidates.sort(key=lambda x: x[1], reverse=True)
             for spread_type, score in candidates:
                 sig = self._build_debit_spread(symbol, spot, spread_type, score)
                 if sig is not None:
                     signals.append(sig)
-                    break  # one spread per underlying
+                    break
 
         signals.sort(key=lambda s: s.momentum, reverse=True)
         return signals

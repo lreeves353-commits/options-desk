@@ -15,13 +15,28 @@ universe:
   - TSLA
 
 strategy:
-  # momentum | midas  (UI dropdown can override for simulations)
-  # Both modes trade bull call spreads and bear put spreads.
+  # UI dropdown overrides for simulations / paper.
+  # Modes: momentum | midas | trend | mean_reversion | pairs | volatility | quant_momentum
+  # All modes trade defined-risk call and/or put debit spreads.
   name: momentum
   lookback_days: 20
   momentum_threshold: 0.03          # |20d return| ≥ 3% → call if +, put if −
   midas_lookback: 60                # MIDAS swing anchor window
   midas_touch_pct: 0.015            # how close price must tag S/R
+  ma_fast: 50                       # trend following fast MA
+  ma_slow: 200                      # trend following slow MA
+  rsi_period: 14
+  rsi_oversold: 30
+  rsi_overbought: 70
+  bb_period: 20
+  bb_std: 2.0
+  pairs_lookback: 20                # relative return window for pairs
+  pairs_min_spread: 0.05            # min relative gap to trade a pair
+  vol_short: 10                     # short realized-vol window
+  vol_long: 60                      # long realized-vol window
+  vol_ratio_threshold: 1.4          # short/long RV ratio to fire
+  quant_lookback: 60                # rank window for quant momentum
+  quant_top_frac: 0.3               # top/bottom fraction to trade
   dte_target: 30                     # days to expiration target
   long_delta: 0.55                   # buy ~ATM/slightly ITM leg
   short_delta: 0.30                  # sell OTM leg (cap risk)
