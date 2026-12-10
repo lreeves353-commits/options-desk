@@ -24,7 +24,10 @@ from src.strategy import StrategyConfig
 ROOT = Path(__file__).resolve().parent.parent
 CONFIG_PATH = ROOT / "config.yaml"
 WEB_DIR = Path(__file__).resolve().parent
-BACKTEST_CACHE = ROOT / "data" / "last_backtest.json"
+DATA_DIR = ROOT / "data"
+BACKTEST_CACHE = DATA_DIR / "last_backtest.json"
+# Writable artifacts dir (Docker mounts ./output as :ro, so prefer data/)
+ARTIFACTS_DIR = DATA_DIR / "artifacts"
 
 runtime: dict[str, Any] = {
     "started_at": None,
@@ -118,9 +121,15 @@ async def paper_loop(poll_seconds: int) -> None:
 async def lifespan(_app: FastAPI):
     cfg = load_config()
     seed_from_backtest_csv(
-        ROOT / "output" / "equity_curve.csv",
+        ARTIFACTS_DIR / "equity_curve.csv",
         ROOT / cfg["paper"].get("equity_history_file", "data/equity_history.jsonl"),
     )
+    # Fall back to bundled local output/ if present (dev machines).
+    if not (ARTIFACTS_DIR / "equity_curve.csv").exists():
+        seed_from_backtest_csv(
+            ROOT / "output" / "equity_curve.csv",
+            ROOT / cfg["paper"].get("equity_history_file", "data/equity_history.jsonl"),
+        )
     runtime["started_at"] = datetime.now(timezone.utc).isoformat()
     poll = int(cfg["paper"].get("poll_seconds", 3600))
     task = asyncio.create_task(paper_loop(poll))
@@ -173,7 +182,9 @@ async def api_status():
     cfg = load_config()
     paper = cfg["paper"]
     state = load_json(ROOT / paper["state_file"], default={}) or {}
-    metrics = load_json(ROOT / "output" / "metrics.json", default={}) or {}
+    metrics = load_json(ARTIFACTS_DIR / "metrics.json", default=None) or load_json(
+        ROOT / "output" / "metrics.json", default={}
+    ) or {}
     history = load_equity_history(ROOT / paper.get("equity_history_file", "data/equity_history.jsonl"))
 
     starting = float(cfg["starting_capital"])
@@ -245,7 +256,7 @@ def _run_backtest_job(start: str | None, end: str | None, seed_chart: bool) -> d
         rebalance_every_n_days=int(bt_cfg.get("rebalance_every_n_days", 1)),
     )
 
-    out_dir = ROOT / "output"
+    out_dir = ARTIFACTS_DIR
     out_dir.mkdir(parents=True, exist_ok=True)
     result.equity_curve.to_csv(out_dir / "equity_curve.csv", header=True)
     if not result.trades.empty:
@@ -300,7 +311,9 @@ def _run_backtest_job(start: str | None, end: str | None, seed_chart: bool) -> d
 async def api_backtest_get():
     cached = load_json(BACKTEST_CACHE, default=None)
     if not cached:
-        metrics = load_json(ROOT / "output" / "metrics.json", default=None)
+        metrics = load_json(ARTIFACTS_DIR / "metrics.json", default=None) or load_json(
+            ROOT / "output" / "metrics.json", default=None
+        )
         if not metrics:
             return JSONResponse({"ok": False, "error": "No simulation yet"}, status_code=404)
         return JSONResponse({"ok": True, "metrics": metrics, "equity_curve": [], "trades": []})

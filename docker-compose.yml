@@ -7,7 +7,6 @@ services:
     volumes:
       - ./data:/app/data
       - ./config.yaml:/app/config.yaml:ro
-      - ./output:/app/output:ro
     restart: unless-stopped
     environment:
       - TZ=America/Los_Angeles
