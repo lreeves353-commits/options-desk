@@ -1,0 +1,211 @@
+"""Paper-trading loop using the same synthetic option model as the backtest."""
+
+from __future__ import annotations
+
+import json
+from datetime import date, datetime, timezone
+from pathlib import Path
+
+import pandas as pd
+import yfinance as yf
+
+from .history import append_equity
+from .options_pricing import make_quote, strike_for_delta
+from .strategy import MomentumBullCallSpread, StrategyConfig
+
+
+def _load_state(path: Path) -> dict:
+    if not path.exists():
+        return {}
+    return json.loads(path.read_text())
+
+
+def _save_state(path: Path, state: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(state, indent=2, default=str))
+
+
+def latest_closes(symbols: list[str], lookback_days: int = 60) -> pd.DataFrame:
+    data = yf.download(
+        symbols,
+        period=f"{lookback_days + 10}d",
+        auto_adjust=True,
+        progress=False,
+        threads=False,
+    )
+    if isinstance(data.columns, pd.MultiIndex):
+        closes = data["Close"].copy()
+    else:
+        closes = data[["Close"]].copy()
+        closes.columns = symbols[:1]
+    closes.index = pd.to_datetime(closes.index).tz_localize(None)
+    return closes.dropna(how="all")
+
+
+def run_paper_once(
+    symbols: list[str],
+    starting_capital: float,
+    strategy_cfg: StrategyConfig,
+    state_file: str,
+    equity_history_file: str | None = None,
+) -> dict:
+    path = Path(state_file)
+    state = _load_state(path)
+
+    strat = MomentumBullCallSpread(strategy_cfg)
+    cash = float(state.get("cash", starting_capital))
+    strat._seq = int(state.get("seq", 0))
+
+    # Restore open positions (minimal fields needed to mark/exit).
+    from .strategy import Position, SpreadLeg
+
+    for raw in state.get("open_positions", []):
+        strat.positions.append(
+            Position(
+                id=raw["id"],
+                underlying=raw["underlying"],
+                opened_on=date.fromisoformat(raw["opened_on"]),
+                long_call=SpreadLeg(**raw["long_call"]),
+                short_call=SpreadLeg(**raw["short_call"]),
+                contracts=raw["contracts"],
+                debit_paid=raw["debit_paid"],
+                max_risk=raw["max_risk"],
+                status="open",
+            )
+        )
+
+    panel = latest_closes(symbols, strategy_cfg.lookback_days + 5)
+    if panel.empty:
+        raise RuntimeError("Could not fetch market data for paper trading")
+
+    ts = panel.index[-1]
+    asof = ts.date()
+    actions: list[str] = []
+
+    for pos in list(strat.open_positions):
+        if pos.underlying not in panel.columns:
+            continue
+        spot = float(panel[pos.underlying].dropna().iloc[-1])
+        if strat.maybe_exit(pos, spot, asof):
+            cash += pos.exit_credit * 100.0 * pos.contracts
+            actions.append(
+                f"CLOSE {pos.id} {pos.underlying} pnl={pos.pnl:.2f} reason={pos.exit_reason}"
+            )
+
+    held = {p.underlying for p in strat.open_positions}
+    mtm = 0.0
+    for pos in strat.open_positions:
+        spot = float(panel[pos.underlying].dropna().iloc[-1])
+        mtm += strat.mark_spread(pos, spot, asof) * 100.0 * pos.contracts
+    equity = cash + mtm
+
+    # Build a mini panel for signal generation (need history).
+    hist_panel = panel.dropna(how="any")
+    if len(hist_panel) > strategy_cfg.lookback_days:
+        for signal in strat.generate_signals(hist_panel, hist_panel.index[-1], held):
+            if len(strat.open_positions) >= strategy_cfg.max_positions:
+                break
+            pos = strat.open_from_signal(signal, asof, equity)
+            if pos is None:
+                continue
+            cost = pos.debit_paid * 100.0 * pos.contracts
+            if cost > cash:
+                pos.status = "cancelled"
+                continue
+            cash -= cost
+            held.add(pos.underlying)
+            actions.append(
+                f"OPEN {pos.id} {pos.underlying} "
+                f"{pos.long_call.strike}/{pos.short_call.strike} "
+                f"x{pos.contracts} debit={pos.debit_paid:.2f}"
+            )
+            equity = cash  # conservative until next mark
+
+    mtm = 0.0
+    open_dump = []
+    for pos in strat.open_positions:
+        spot = float(panel[pos.underlying].dropna().iloc[-1])
+        mark = strat.mark_spread(pos, spot, asof)
+        mtm += mark * 100.0 * pos.contracts
+        open_dump.append(
+            {
+                "id": pos.id,
+                "underlying": pos.underlying,
+                "opened_on": pos.opened_on.isoformat(),
+                "long_call": pos.long_call.__dict__,
+                "short_call": pos.short_call.__dict__,
+                "contracts": pos.contracts,
+                "debit_paid": pos.debit_paid,
+                "max_risk": pos.max_risk,
+                "mark": mark,
+            }
+        )
+
+    closed = [
+        {
+            "id": p.id,
+            "underlying": p.underlying,
+            "pnl": p.pnl,
+            "exit_reason": p.exit_reason,
+            "closed_on": p.closed_on.isoformat() if p.closed_on else None,
+        }
+        for p in strat.positions
+        if p.status == "closed"
+    ]
+    prior_closed = state.get("closed_positions", [])
+    # Keep history; avoid dupes by id.
+    known = {c["id"] for c in prior_closed}
+    for c in closed:
+        if c["id"] not in known:
+            prior_closed.append(c)
+
+    equity = cash + mtm
+    snapshot = {
+        "updated_at": datetime.now(timezone.utc).isoformat(),
+        "asof": asof.isoformat(),
+        "cash": cash,
+        "equity": equity,
+        "seq": strat._seq,
+        "open_positions": open_dump,
+        "closed_positions": prior_closed,
+        "actions": actions,
+        "status": "running",
+        "last_error": None,
+    }
+    _save_state(path, snapshot)
+    if equity_history_file:
+        append_equity(
+            equity_history_file,
+            equity=equity,
+            cash=cash,
+            open_positions=len(open_dump),
+            source="paper",
+        )
+    return snapshot
+
+
+def preview_chain(symbol: str, cfg: StrategyConfig) -> dict:
+    """Helper: show the synthetic strikes the bot would use today."""
+    t = yf.Ticker(symbol)
+    hist = t.history(period="5d")
+    if hist.empty:
+        raise ValueError(f"No spot for {symbol}")
+    spot = float(hist["Close"].iloc[-1])
+    step = 1.0 if spot >= 50 else 0.5
+    long_k = strike_for_delta(
+        spot, cfg.long_delta, cfg.dte_target, cfg.risk_free_rate, cfg.iv_annual, "C", step
+    )
+    short_k = strike_for_delta(
+        spot, cfg.short_delta, cfg.dte_target, cfg.risk_free_rate, cfg.iv_annual, "C", step
+    )
+    if short_k <= long_k:
+        short_k = long_k + step
+    long_q = make_quote(symbol, spot, long_k, cfg.dte_target, cfg.risk_free_rate, cfg.iv_annual, "C", cfg.bid_ask_spread_pct)
+    short_q = make_quote(symbol, spot, short_k, cfg.dte_target, cfg.risk_free_rate, cfg.iv_annual, "C", cfg.bid_ask_spread_pct)
+    return {
+        "symbol": symbol,
+        "spot": spot,
+        "long": long_q.__dict__,
+        "short": short_q.__dict__,
+        "debit_ask": long_q.ask - short_q.bid,
+    }

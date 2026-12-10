@@ -1,0 +1,12 @@
+services:
+  - type: web
+    name: options-desk
+    runtime: docker
+    plan: free
+    region: oregon
+    healthCheckPath: /api/health
+    envVars:
+      - key: PYTHONUNBUFFERED
+        value: "1"
+      - key: KEEP_AWAKE
+        value: "1"

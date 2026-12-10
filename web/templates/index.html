@@ -1,0 +1,113 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>{{ title }}</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=Outfit:wght@400;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/static/styles.css" />
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.6/dist/chart.umd.min.js" defer></script>
+  <script src="/static/app.js" defer></script>
+</head>
+<body>
+  <div class="atmosphere" aria-hidden="true"></div>
+  <header class="top">
+    <div class="brand-block">
+      <p class="brand">{{ title }}</p>
+      <h1>Live paper monitor</h1>
+    </div>
+    <div class="status-pill" id="status-pill">
+      <span class="pulse" id="pulse"></span>
+      <span id="status-text">connecting</span>
+    </div>
+  </header>
+
+  <main>
+    <section class="hero-metrics" aria-label="Account">
+      <div class="metric lead">
+        <span class="label">Equity</span>
+        <span class="value" id="equity">—</span>
+        <span class="sub" id="pnl">vs ${{ starting_capital }} start</span>
+      </div>
+      <div class="metric">
+        <span class="label">Cash</span>
+        <span class="value" id="cash">—</span>
+      </div>
+      <div class="metric">
+        <span class="label">Open</span>
+        <span class="value" id="open-count">—</span>
+      </div>
+      <div class="metric">
+        <span class="label">Closed / win</span>
+        <span class="value" id="closed-win">—</span>
+      </div>
+    </section>
+
+    <section class="chart-panel" aria-label="Equity curve">
+      <div class="panel-head">
+        <h2>Equity curve</h2>
+        <p id="cycle-meta">Waiting for first cycle…</p>
+      </div>
+      <canvas id="equity-chart" height="120"></canvas>
+    </section>
+
+    <div class="grid-two">
+      <section class="panel" aria-label="Open positions">
+        <div class="panel-head">
+          <h2>Open positions</h2>
+          <button type="button" id="run-cycle" class="btn">Run cycle now</button>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>ID</th>
+                <th>Ticker</th>
+                <th>Spread</th>
+                <th>Qty</th>
+                <th>Debit</th>
+                <th>Mark</th>
+              </tr>
+            </thead>
+            <tbody id="open-body">
+              <tr><td colspan="6" class="empty">No open spreads</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="panel" aria-label="Recent closes">
+        <div class="panel-head">
+          <h2>Recent closes</h2>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>ID</th>
+                <th>Ticker</th>
+                <th>P&amp;L</th>
+                <th>Reason</th>
+                <th>Closed</th>
+              </tr>
+            </thead>
+            <tbody id="closed-body">
+              <tr><td colspan="5" class="empty">No closed trades yet</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+    </div>
+
+    <section class="panel" aria-label="Bot info">
+      <div class="panel-head">
+        <h2>Bot</h2>
+        <p id="error-line" class="error" hidden></p>
+      </div>
+      <dl class="facts" id="facts"></dl>
+    </section>
+  </main>
+</body>
+</html>

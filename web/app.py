@@ -1,0 +1,235 @@
+"""Always-on paper options monitor: FastAPI + background trading loop."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from contextlib import asynccontextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+import yaml
+from fastapi import FastAPI, Request
+from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+from fastapi.templating import Jinja2Templates
+
+from src.history import load_equity_history, load_json, seed_from_backtest_csv
+from src.paper import run_paper_once
+from src.strategy import StrategyConfig
+
+ROOT = Path(__file__).resolve().parent.parent
+CONFIG_PATH = ROOT / "config.yaml"
+WEB_DIR = Path(__file__).resolve().parent
+
+runtime: dict[str, Any] = {
+    "started_at": None,
+    "last_cycle_at": None,
+    "last_error": None,
+    "cycles": 0,
+    "running": False,
+    "next_cycle_at": None,
+}
+
+
+def load_config() -> dict:
+    with CONFIG_PATH.open() as f:
+        return yaml.safe_load(f)
+
+
+def strategy_from_config(cfg: dict) -> StrategyConfig:
+    s = cfg["strategy"]
+    return StrategyConfig(
+        lookback_days=s["lookback_days"],
+        momentum_threshold=s["momentum_threshold"],
+        dte_target=s["dte_target"],
+        long_delta=s["long_delta"],
+        short_delta=s["short_delta"],
+        max_positions=s["max_positions"],
+        risk_per_trade_pct=s["risk_per_trade_pct"],
+        max_portfolio_risk_pct=s["max_portfolio_risk_pct"],
+        take_profit_pct=s["take_profit_pct"],
+        stop_loss_pct=s["stop_loss_pct"],
+        min_dte_to_hold=s["min_dte_to_hold"],
+        iv_annual=s["iv_annual"],
+        bid_ask_spread_pct=s["bid_ask_spread_pct"],
+        risk_free_rate=cfg.get("risk_free_rate", 0.045),
+    )
+
+
+def run_cycle() -> dict:
+    cfg = load_config()
+    paper = cfg["paper"]
+    try:
+        snap = run_paper_once(
+            symbols=cfg["universe"],
+            starting_capital=float(cfg["starting_capital"]),
+            strategy_cfg=strategy_from_config(cfg),
+            state_file=str(ROOT / paper["state_file"]),
+            equity_history_file=str(ROOT / paper.get("equity_history_file", "data/equity_history.jsonl")),
+        )
+        runtime["last_cycle_at"] = datetime.now(timezone.utc).isoformat()
+        runtime["last_error"] = None
+        runtime["cycles"] += 1
+        return snap
+    except Exception as exc:  # noqa: BLE001 — surface to monitor
+        runtime["last_error"] = str(exc)
+        runtime["last_cycle_at"] = datetime.now(timezone.utc).isoformat()
+        state_path = ROOT / paper["state_file"]
+        state = load_json(state_path, default={}) or {}
+        state["last_error"] = str(exc)
+        state["status"] = "error"
+        state_path.parent.mkdir(parents=True, exist_ok=True)
+        state_path.write_text(json.dumps(state, indent=2, default=str))
+        raise
+
+
+async def paper_loop(poll_seconds: int) -> None:
+    runtime["running"] = True
+    # First cycle shortly after boot so the dashboard has live data.
+    await asyncio.sleep(2)
+    while True:
+        try:
+            await asyncio.to_thread(run_cycle)
+        except Exception:
+            # Keep the service alive; error is recorded in runtime/state.
+            pass
+        runtime["next_cycle_at"] = (
+            datetime.now(timezone.utc).timestamp() + poll_seconds
+        )
+        await asyncio.sleep(poll_seconds)
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    cfg = load_config()
+    seed_from_backtest_csv(
+        ROOT / "output" / "equity_curve.csv",
+        ROOT / cfg["paper"].get("equity_history_file", "data/equity_history.jsonl"),
+    )
+    runtime["started_at"] = datetime.now(timezone.utc).isoformat()
+    poll = int(cfg["paper"].get("poll_seconds", 3600))
+    task = asyncio.create_task(paper_loop(poll))
+    try:
+        yield
+    finally:
+        runtime["running"] = False
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+
+
+app = FastAPI(title="Options Desk", lifespan=lifespan)
+app.mount("/static", StaticFiles(directory=str(WEB_DIR / "static")), name="static")
+templates = Jinja2Templates(directory=str(WEB_DIR / "templates"))
+
+
+@app.get("/", response_class=HTMLResponse)
+async def index(request: Request):
+    cfg = load_config()
+    return templates.TemplateResponse(
+        request,
+        "index.html",
+        {
+            "title": cfg.get("web", {}).get("title", "Options Desk"),
+            "starting_capital": cfg["starting_capital"],
+        },
+    )
+
+
+@app.get("/api/health")
+async def api_health():
+    """Cheap health/keep-alive endpoint for Render + external cron."""
+    return JSONResponse(
+        {
+            "ok": True,
+            "running": runtime["running"],
+            "cycles": runtime["cycles"],
+            "started_at": runtime["started_at"],
+            "last_cycle_at": runtime["last_cycle_at"],
+            "last_error": runtime["last_error"],
+        }
+    )
+
+
+@app.get("/api/status")
+async def api_status():
+    cfg = load_config()
+    paper = cfg["paper"]
+    state = load_json(ROOT / paper["state_file"], default={}) or {}
+    metrics = load_json(ROOT / "output" / "metrics.json", default={}) or {}
+    history = load_equity_history(ROOT / paper.get("equity_history_file", "data/equity_history.jsonl"))
+
+    starting = float(cfg["starting_capital"])
+    equity = float(state.get("equity", starting))
+    cash = float(state.get("cash", starting))
+    open_pos = state.get("open_positions", [])
+    closed = state.get("closed_positions", [])
+    pnl = equity - starting
+    pnl_pct = (pnl / starting) * 100.0 if starting else 0.0
+
+    wins = [t for t in closed if float(t.get("pnl", 0) or 0) > 0]
+    win_rate = (len(wins) / len(closed) * 100.0) if closed else None
+
+    return JSONResponse(
+        {
+            "bot": {
+                "name": cfg["strategy"]["name"],
+                "universe": cfg["universe"],
+                "poll_seconds": paper.get("poll_seconds", 3600),
+                "started_at": runtime["started_at"],
+                "last_cycle_at": runtime["last_cycle_at"],
+                "next_cycle_at": runtime["next_cycle_at"],
+                "cycles": runtime["cycles"],
+                "running": runtime["running"],
+                "last_error": runtime["last_error"] or state.get("last_error"),
+            },
+            "account": {
+                "starting_capital": starting,
+                "equity": equity,
+                "cash": cash,
+                "pnl": pnl,
+                "pnl_pct": pnl_pct,
+                "open_count": len(open_pos),
+                "closed_count": len(closed),
+                "win_rate_pct": win_rate,
+                "asof": state.get("asof"),
+                "updated_at": state.get("updated_at"),
+            },
+            "open_positions": open_pos,
+            "closed_positions": list(reversed(closed[-40:])),
+            "actions": state.get("actions", []),
+            "backtest_metrics": metrics,
+            "equity_history": history,
+        }
+    )
+
+
+@app.post("/api/cycle")
+async def api_cycle():
+    """Manual trigger for an immediate paper cycle."""
+    try:
+        snap = await asyncio.to_thread(run_cycle)
+        return JSONResponse({"ok": True, "snapshot": snap})
+    except Exception as exc:  # noqa: BLE001
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+
+
+def main() -> None:
+    import uvicorn
+
+    cfg = load_config()
+    web = cfg.get("web", {})
+    uvicorn.run(
+        "web.app:app",
+        host=web.get("host", "0.0.0.0"),
+        port=int(web.get("port", 8080)),
+        reload=False,
+    )
+
+
+if __name__ == "__main__":
+    main()

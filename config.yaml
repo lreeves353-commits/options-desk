@@ -1,0 +1,46 @@
+# Paper options bot — defined-risk bull call debit spreads
+starting_capital: 10000
+risk_free_rate: 0.045
+
+universe:
+  - SPY
+  - QQQ
+  - IWM
+  - AAPL
+  - MSFT
+  - NVDA
+  - AMZN
+  - META
+  - GOOGL
+  - TSLA
+
+strategy:
+  name: momentum_bull_call_spread
+  lookback_days: 20
+  momentum_threshold: 0.03          # require ~3%+ 20-day return
+  dte_target: 30                     # days to expiration target
+  long_delta: 0.55                   # buy ~ATM/slightly ITM call
+  short_delta: 0.30                  # sell OTM call (cap)
+  max_positions: 4
+  risk_per_trade_pct: 0.05           # max 5% of equity per spread debit
+  max_portfolio_risk_pct: 0.20       # max 20% of equity in open debit
+  take_profit_pct: 0.50              # close at +50% of debit paid
+  stop_loss_pct: 0.50                # close at -50% of debit paid
+  min_dte_to_hold: 7                 # force exit inside 7 DTE
+  iv_annual: 0.28                    # baseline IV when estimating option prices
+  bid_ask_spread_pct: 0.04           # synthetic slippage vs mid
+
+backtest:
+  start: "2023-01-01"
+  end: "2025-12-01"
+  rebalance_every_n_days: 1
+
+paper:
+  poll_seconds: 3600
+  state_file: data/paper_state.json
+  equity_history_file: data/equity_history.jsonl
+
+web:
+  host: 0.0.0.0
+  port: 8090
+  title: "Options Desk"

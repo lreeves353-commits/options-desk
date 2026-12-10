@@ -1,0 +1,168 @@
+"""Event-driven backtest for momentum bull-call debit spreads."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from datetime import date
+
+import numpy as np
+import pandas as pd
+
+from .market_data import aligned_close_panel, load_universe
+from .strategy import MomentumBullCallSpread, StrategyConfig
+
+
+@dataclass
+class BacktestResult:
+    equity_curve: pd.Series
+    trades: pd.DataFrame
+    metrics: dict[str, float]
+    daily: pd.DataFrame = field(default_factory=pd.DataFrame)
+
+
+def _max_drawdown(equity: pd.Series) -> float:
+    peak = equity.cummax()
+    dd = equity / peak - 1.0
+    return float(dd.min())
+
+
+def compute_metrics(equity: pd.Series, trades: pd.DataFrame, starting: float) -> dict[str, float]:
+    rets = equity.pct_change().dropna()
+    total_return = float(equity.iloc[-1] / starting - 1.0)
+    years = max((equity.index[-1] - equity.index[0]).days / 365.25, 1e-9)
+    cagr = float((equity.iloc[-1] / starting) ** (1 / years) - 1.0) if equity.iloc[-1] > 0 else -1.0
+    vol = float(rets.std() * np.sqrt(252)) if len(rets) else 0.0
+    sharpe = float((rets.mean() * 252) / vol) if vol > 1e-12 else 0.0
+    win_rate = float((trades["pnl"] > 0).mean()) if len(trades) else 0.0
+    avg_pnl = float(trades["pnl"].mean()) if len(trades) else 0.0
+    return {
+        "starting_capital": starting,
+        "ending_capital": float(equity.iloc[-1]),
+        "total_return_pct": total_return * 100.0,
+        "cagr_pct": cagr * 100.0,
+        "max_drawdown_pct": _max_drawdown(equity) * 100.0,
+        "volatility_pct": vol * 100.0,
+        "sharpe": sharpe,
+        "trades": float(len(trades)),
+        "win_rate_pct": win_rate * 100.0,
+        "avg_trade_pnl": avg_pnl,
+        "years": years,
+    }
+
+
+def run_backtest(
+    symbols: list[str],
+    start: str,
+    end: str,
+    starting_capital: float,
+    strategy_cfg: StrategyConfig,
+    rebalance_every_n_days: int = 1,
+) -> BacktestResult:
+    histories = load_universe(symbols, start, end)
+    panel = aligned_close_panel(histories)
+    if panel.empty:
+        raise ValueError("No overlapping price history for universe")
+
+    strat = MomentumBullCallSpread(strategy_cfg)
+    cash = starting_capital
+    equity_rows: list[tuple[pd.Timestamp, float, float, int]] = []
+
+    dates = list(panel.index)
+    for i, ts in enumerate(dates):
+        asof: date = ts.date()
+        # Mark / exit open positions first.
+        for pos in list(strat.open_positions):
+            spot = float(panel.loc[ts, pos.underlying])
+            closed = strat.maybe_exit(pos, spot, asof)
+            if closed:
+                # Receive close credit (can be negative if worthless / underwater).
+                cash += pos.exit_credit * 100.0 * pos.contracts
+
+        # Open new positions on rebalance days.
+        if i % max(rebalance_every_n_days, 1) == 0:
+            held = {p.underlying for p in strat.open_positions}
+            # Equity for sizing = cash + MTM of open spreads.
+            mtm = 0.0
+            for pos in strat.open_positions:
+                spot = float(panel.loc[ts, pos.underlying])
+                mtm += strat.mark_spread(pos, spot, asof) * 100.0 * pos.contracts
+            equity = cash + mtm
+
+            for signal in strat.generate_signals(panel, ts, held):
+                if len(strat.open_positions) >= strategy_cfg.max_positions:
+                    break
+                # Refresh equity after each potential fill.
+                mtm = sum(
+                    strat.mark_spread(p, float(panel.loc[ts, p.underlying]), asof) * 100.0 * p.contracts
+                    for p in strat.open_positions
+                )
+                equity = cash + mtm
+                pos = strat.open_from_signal(signal, asof, equity)
+                if pos is None:
+                    continue
+                cost = pos.debit_paid * 100.0 * pos.contracts
+                if cost > cash:
+                    # Roll back oversized open.
+                    pos.status = "cancelled"
+                    continue
+                cash -= cost
+                held.add(pos.underlying)
+
+        mtm = 0.0
+        for pos in strat.open_positions:
+            spot = float(panel.loc[ts, pos.underlying])
+            mtm += strat.mark_spread(pos, spot, asof) * 100.0 * pos.contracts
+        equity_rows.append((ts, cash + mtm, cash, len(strat.open_positions)))
+
+    # Force-close anything still open on last day.
+    last_ts = dates[-1]
+    last_day = last_ts.date()
+    for pos in list(strat.open_positions):
+        spot = float(panel.loc[last_ts, pos.underlying])
+        credit = strat.mark_spread(pos, spot, last_day)
+        pos.status = "closed"
+        pos.closed_on = last_day
+        pos.exit_credit = credit
+        pos.pnl = (credit - pos.debit_paid) * 100.0 * pos.contracts
+        pos.exit_reason = "backtest_end"
+        cash += credit * 100.0 * pos.contracts
+
+    equity_curve = pd.Series(
+        {ts: eq for ts, eq, _, _ in equity_rows},
+        name="equity",
+    )
+    # Patch final equity after forced closes.
+    equity_curve.iloc[-1] = cash
+
+    trade_rows = []
+    for p in strat.positions:
+        if p.status != "closed":
+            continue
+        trade_rows.append(
+            {
+                "id": p.id,
+                "underlying": p.underlying,
+                "opened_on": p.opened_on,
+                "closed_on": p.closed_on,
+                "long_strike": p.long_call.strike,
+                "short_strike": p.short_call.strike,
+                "contracts": p.contracts,
+                "debit": p.debit_paid,
+                "exit_credit": p.exit_credit,
+                "pnl": p.pnl,
+                "exit_reason": p.exit_reason,
+            }
+        )
+    trades = pd.DataFrame(trade_rows)
+    daily = pd.DataFrame(
+        equity_rows,
+        columns=["date", "equity", "cash", "open_positions"],
+    ).set_index("date")
+
+    metrics = compute_metrics(equity_curve, trades, starting_capital)
+    return BacktestResult(
+        equity_curve=equity_curve,
+        trades=trades,
+        metrics=metrics,
+        daily=daily,
+    )

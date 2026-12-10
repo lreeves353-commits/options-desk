@@ -1,0 +1,276 @@
+"""Momentum bull-call debit spread strategy (defined risk)."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from datetime import date
+from typing import Any
+
+import pandas as pd
+
+from .options_pricing import make_quote, strike_for_delta
+
+
+@dataclass
+class SpreadLeg:
+    right: str
+    strike: float
+    side: str  # "buy" or "sell"
+    entry_price: float
+    dte_at_entry: int
+
+
+@dataclass
+class Position:
+    id: str
+    underlying: str
+    opened_on: date
+    long_call: SpreadLeg
+    short_call: SpreadLeg
+    contracts: int
+    debit_paid: float  # per share
+    max_risk: float  # total dollars at risk (debit * 100 * contracts)
+    status: str = "open"
+    closed_on: date | None = None
+    exit_credit: float | None = None
+    pnl: float = 0.0
+    exit_reason: str = ""
+
+
+@dataclass
+class Signal:
+    underlying: str
+    momentum: float
+    long_strike: float
+    short_strike: float
+    dte: int
+    debit_ask: float
+    long_ask: float
+    short_bid: float
+
+
+@dataclass
+class StrategyConfig:
+    lookback_days: int = 20
+    momentum_threshold: float = 0.03
+    dte_target: int = 30
+    long_delta: float = 0.55
+    short_delta: float = 0.30
+    max_positions: int = 4
+    risk_per_trade_pct: float = 0.05
+    max_portfolio_risk_pct: float = 0.20
+    take_profit_pct: float = 0.50
+    stop_loss_pct: float = 0.50
+    min_dte_to_hold: int = 7
+    iv_annual: float = 0.28
+    bid_ask_spread_pct: float = 0.04
+    risk_free_rate: float = 0.045
+
+
+class MomentumBullCallSpread:
+    def __init__(self, cfg: StrategyConfig):
+        self.cfg = cfg
+        self.positions: list[Position] = []
+        self._seq = 0
+
+    @property
+    def open_positions(self) -> list[Position]:
+        return [p for p in self.positions if p.status == "open"]
+
+    def open_risk(self) -> float:
+        return sum(p.max_risk for p in self.open_positions)
+
+    def momentum(self, closes: pd.Series, asof: pd.Timestamp) -> float | None:
+        hist = closes.loc[:asof].dropna()
+        if len(hist) <= self.cfg.lookback_days:
+            return None
+        past = hist.iloc[-(self.cfg.lookback_days + 1)]
+        now = hist.iloc[-1]
+        if past <= 0:
+            return None
+        return float(now / past - 1.0)
+
+    def generate_signals(
+        self,
+        panel: pd.DataFrame,
+        asof: pd.Timestamp,
+        held: set[str],
+    ) -> list[Signal]:
+        signals: list[Signal] = []
+        for symbol in panel.columns:
+            if symbol in held:
+                continue
+            mom = self.momentum(panel[symbol], asof)
+            if mom is None or mom < self.cfg.momentum_threshold:
+                continue
+
+            spot = float(panel.loc[asof, symbol])
+            step = 1.0 if spot >= 50 else 0.5
+            long_k = strike_for_delta(
+                spot,
+                self.cfg.long_delta,
+                self.cfg.dte_target,
+                self.cfg.risk_free_rate,
+                self.cfg.iv_annual,
+                "C",
+                step,
+            )
+            short_k = strike_for_delta(
+                spot,
+                self.cfg.short_delta,
+                self.cfg.dte_target,
+                self.cfg.risk_free_rate,
+                self.cfg.iv_annual,
+                "C",
+                step,
+            )
+            if short_k <= long_k:
+                short_k = long_k + step
+
+            long_q = make_quote(
+                symbol,
+                spot,
+                long_k,
+                self.cfg.dte_target,
+                self.cfg.risk_free_rate,
+                self.cfg.iv_annual,
+                "C",
+                self.cfg.bid_ask_spread_pct,
+            )
+            short_q = make_quote(
+                symbol,
+                spot,
+                short_k,
+                self.cfg.dte_target,
+                self.cfg.risk_free_rate,
+                self.cfg.iv_annual,
+                "C",
+                self.cfg.bid_ask_spread_pct,
+            )
+            debit = long_q.ask - short_q.bid
+            width = short_k - long_k
+            if debit <= 0.05 or debit >= width:
+                continue
+
+            signals.append(
+                Signal(
+                    underlying=symbol,
+                    momentum=mom,
+                    long_strike=long_k,
+                    short_strike=short_k,
+                    dte=self.cfg.dte_target,
+                    debit_ask=debit,
+                    long_ask=long_q.ask,
+                    short_bid=short_q.bid,
+                )
+            )
+
+        signals.sort(key=lambda s: s.momentum, reverse=True)
+        return signals
+
+    def size_contracts(self, equity: float, debit: float) -> int:
+        if debit <= 0:
+            return 0
+        risk_budget = equity * self.cfg.risk_per_trade_pct
+        remaining = equity * self.cfg.max_portfolio_risk_pct - self.open_risk()
+        budget = max(0.0, min(risk_budget, remaining))
+        cost_per = debit * 100.0
+        return int(budget // cost_per)
+
+    def open_from_signal(self, signal: Signal, asof: date, equity: float) -> Position | None:
+        if len(self.open_positions) >= self.cfg.max_positions:
+            return None
+        contracts = self.size_contracts(equity, signal.debit_ask)
+        if contracts < 1:
+            return None
+
+        self._seq += 1
+        pos = Position(
+            id=f"P{self._seq:04d}",
+            underlying=signal.underlying,
+            opened_on=asof,
+            long_call=SpreadLeg(
+                right="C",
+                strike=signal.long_strike,
+                side="buy",
+                entry_price=signal.long_ask,
+                dte_at_entry=signal.dte,
+            ),
+            short_call=SpreadLeg(
+                right="C",
+                strike=signal.short_strike,
+                side="sell",
+                entry_price=signal.short_bid,
+                dte_at_entry=signal.dte,
+            ),
+            contracts=contracts,
+            debit_paid=signal.debit_ask,
+            max_risk=signal.debit_ask * 100.0 * contracts,
+        )
+        self.positions.append(pos)
+        return pos
+
+    def mark_spread(self, pos: Position, spot: float, asof: date) -> float:
+        """Return mid debit to close (what we'd pay/receive as credit when closing)."""
+        elapsed = (asof - pos.opened_on).days
+        dte = max(pos.long_call.dte_at_entry - elapsed, 0)
+        long_q = make_quote(
+            pos.underlying,
+            spot,
+            pos.long_call.strike,
+            dte,
+            self.cfg.risk_free_rate,
+            self.cfg.iv_annual,
+            "C",
+            self.cfg.bid_ask_spread_pct,
+        )
+        short_q = make_quote(
+            pos.underlying,
+            spot,
+            pos.short_call.strike,
+            dte,
+            self.cfg.risk_free_rate,
+            self.cfg.iv_annual,
+            "C",
+            self.cfg.bid_ask_spread_pct,
+        )
+        # Closing: sell long at bid, buy short at ask → net credit
+        return long_q.bid - short_q.ask
+
+    def maybe_exit(self, pos: Position, spot: float, asof: date) -> bool:
+        if pos.status != "open":
+            return False
+
+        elapsed = (asof - pos.opened_on).days
+        dte = max(pos.long_call.dte_at_entry - elapsed, 0)
+        close_credit = self.mark_spread(pos, spot, asof)
+        pnl_pct = (close_credit - pos.debit_paid) / pos.debit_paid
+
+        reason = ""
+        if pnl_pct >= self.cfg.take_profit_pct:
+            reason = "take_profit"
+        elif pnl_pct <= -self.cfg.stop_loss_pct:
+            reason = "stop_loss"
+        elif dte <= self.cfg.min_dte_to_hold:
+            reason = "time_exit"
+
+        if not reason:
+            return False
+
+        pos.status = "closed"
+        pos.closed_on = asof
+        pos.exit_credit = close_credit
+        pos.pnl = (close_credit - pos.debit_paid) * 100.0 * pos.contracts
+        pos.exit_reason = reason
+        return True
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "positions": [p.__dict__ | {
+                "long_call": p.long_call.__dict__,
+                "short_call": p.short_call.__dict__,
+                "opened_on": p.opened_on.isoformat(),
+                "closed_on": p.closed_on.isoformat() if p.closed_on else None,
+            } for p in self.positions],
+            "seq": self._seq,
+        }
