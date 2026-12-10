@@ -290,7 +290,8 @@ td.empty {
   color: var(--muted);
 }
 
-.sim-form input[type="date"] {
+.sim-form input[type="date"],
+.sim-form select {
   font-family: var(--font-mono);
   font-size: 0.9rem;
   color: var(--ink);
@@ -298,6 +299,7 @@ td.empty {
   border-radius: 10px;
   padding: 0.55rem 0.7rem;
   background: rgba(255, 255, 255, 0.9);
+  min-width: 12rem;
 }
 
 .sim-status {

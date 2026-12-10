@@ -39,3 +39,10 @@ def aligned_close_panel(histories: dict[str, pd.DataFrame]) -> pd.DataFrame:
     panel = pd.DataFrame(closes).dropna(how="any")
     panel.index = pd.to_datetime(panel.index)
     return panel
+
+
+def aligned_volume_panel(histories: dict[str, pd.DataFrame]) -> pd.DataFrame:
+    volumes = {sym: df["Volume"] for sym, df in histories.items()}
+    panel = pd.DataFrame(volumes)
+    panel.index = pd.to_datetime(panel.index)
+    return panel.fillna(0.0)

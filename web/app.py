@@ -19,13 +19,14 @@ from pydantic import BaseModel, Field
 from src.backtest import run_backtest
 from src.history import load_equity_history, load_json, seed_from_backtest_csv
 from src.paper import run_paper_once
-from src.strategy import StrategyConfig
+from src.strategy import STRATEGY_CHOICES, StrategyConfig
 
 ROOT = Path(__file__).resolve().parent.parent
 CONFIG_PATH = ROOT / "config.yaml"
 WEB_DIR = Path(__file__).resolve().parent
 DATA_DIR = ROOT / "data"
 BACKTEST_CACHE = DATA_DIR / "last_backtest.json"
+STRATEGY_FILE = DATA_DIR / "selected_strategy.json"
 # Writable artifacts dir (Docker mounts ./output as :ro, so prefer data/)
 ARTIFACTS_DIR = DATA_DIR / "artifacts"
 
@@ -43,6 +44,7 @@ runtime: dict[str, Any] = {
 class BacktestRequest(BaseModel):
     start: str | None = Field(default=None, description="YYYY-MM-DD")
     end: str | None = Field(default=None, description="YYYY-MM-DD")
+    strategy: str | None = Field(default=None, description="momentum | midas")
     seed_chart: bool = Field(
         default=True,
         description="Replace the monitor equity chart with this simulation",
@@ -54,11 +56,33 @@ def load_config() -> dict:
         return yaml.safe_load(f)
 
 
-def strategy_from_config(cfg: dict) -> StrategyConfig:
+def selected_strategy_name(cfg: dict | None = None) -> str:
+    cfg = cfg or load_config()
+    saved = load_json(STRATEGY_FILE, default={}) or {}
+    name = saved.get("strategy") or cfg.get("strategy", {}).get("name") or "momentum"
+    name = str(name).lower()
+    if name not in {k for k, _ in STRATEGY_CHOICES}:
+        return "momentum"
+    return name
+
+
+def save_selected_strategy(name: str) -> None:
+    name = str(name).lower()
+    if name not in {k for k, _ in STRATEGY_CHOICES}:
+        raise ValueError(f"Unknown strategy: {name}")
+    STRATEGY_FILE.parent.mkdir(parents=True, exist_ok=True)
+    STRATEGY_FILE.write_text(json.dumps({"strategy": name}, indent=2))
+
+
+def strategy_from_config(cfg: dict, override: str | None = None) -> StrategyConfig:
     s = cfg["strategy"]
+    name = (override or selected_strategy_name(cfg)).lower()
     return StrategyConfig(
+        name=name,
         lookback_days=s["lookback_days"],
         momentum_threshold=s["momentum_threshold"],
+        midas_lookback=int(s.get("midas_lookback", 60)),
+        midas_touch_pct=float(s.get("midas_touch_pct", 0.015)),
         dte_target=s["dte_target"],
         long_delta=s["long_delta"],
         short_delta=s["short_delta"],
@@ -201,7 +225,8 @@ async def api_status():
     return JSONResponse(
         {
             "bot": {
-                "name": cfg["strategy"]["name"],
+                "name": selected_strategy_name(cfg),
+                "strategy_choices": [{"id": k, "label": v} for k, v in STRATEGY_CHOICES],
                 "universe": cfg["universe"],
                 "poll_seconds": paper.get("poll_seconds", 3600),
                 "started_at": runtime["started_at"],
@@ -242,17 +267,25 @@ async def api_cycle():
         return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
 
 
-def _run_backtest_job(start: str | None, end: str | None, seed_chart: bool) -> dict[str, Any]:
+def _run_backtest_job(
+    start: str | None,
+    end: str | None,
+    seed_chart: bool,
+    strategy: str | None = None,
+) -> dict[str, Any]:
     cfg = load_config()
     bt_cfg = cfg.get("backtest", {})
     start_s = start or bt_cfg.get("start", "2023-01-01")
     end_s = end or bt_cfg.get("end", "2025-12-01")
+    if strategy:
+        save_selected_strategy(strategy)
+    strat_cfg = strategy_from_config(cfg, override=strategy)
     result = run_backtest(
         symbols=cfg["universe"],
         start=start_s,
         end=end_s,
         starting_capital=float(cfg["starting_capital"]),
-        strategy_cfg=strategy_from_config(cfg),
+        strategy_cfg=strat_cfg,
         rebalance_every_n_days=int(bt_cfg.get("rebalance_every_n_days", 1)),
     )
 
@@ -279,6 +312,7 @@ def _run_backtest_job(start: str | None, end: str | None, seed_chart: bool) -> d
         "ran_at": datetime.now(timezone.utc).isoformat(),
         "start": start_s,
         "end": end_s,
+        "strategy": strat_cfg.name,
         "metrics": result.metrics,
         "equity_curve": equity_points,
         "trades": trades,
@@ -334,6 +368,7 @@ async def api_backtest_run(body: BacktestRequest):
             body.start,
             body.end,
             body.seed_chart,
+            body.strategy,
         )
         return JSONResponse(payload)
     except Exception as exc:  # noqa: BLE001

@@ -25,7 +25,7 @@ def _save_state(path: Path, state: dict) -> None:
     path.write_text(json.dumps(state, indent=2, default=str))
 
 
-def latest_closes(symbols: list[str], lookback_days: int = 60) -> pd.DataFrame:
+def latest_market(symbols: list[str], lookback_days: int = 60) -> tuple[pd.DataFrame, pd.DataFrame]:
     data = yf.download(
         symbols,
         period=f"{lookback_days + 10}d",
@@ -35,11 +35,22 @@ def latest_closes(symbols: list[str], lookback_days: int = 60) -> pd.DataFrame:
     )
     if isinstance(data.columns, pd.MultiIndex):
         closes = data["Close"].copy()
+        volumes = data["Volume"].copy()
     else:
         closes = data[["Close"]].copy()
         closes.columns = symbols[:1]
+        volumes = data[["Volume"]].copy()
+        volumes.columns = symbols[:1]
     closes.index = pd.to_datetime(closes.index).tz_localize(None)
-    return closes.dropna(how="all")
+    volumes.index = pd.to_datetime(volumes.index).tz_localize(None)
+    closes = closes.dropna(how="all")
+    volumes = volumes.reindex(closes.index).fillna(0.0)
+    return closes, volumes
+
+
+def latest_closes(symbols: list[str], lookback_days: int = 60) -> pd.DataFrame:
+    closes, _ = latest_market(symbols, lookback_days)
+    return closes
 
 
 def run_paper_once(
@@ -74,7 +85,8 @@ def run_paper_once(
             )
         )
 
-    panel = latest_closes(symbols, strategy_cfg.lookback_days + 5)
+    lookback = max(strategy_cfg.lookback_days, strategy_cfg.midas_lookback) + 5
+    panel, volumes = latest_market(symbols, lookback)
     if panel.empty:
         raise RuntimeError("Could not fetch market data for paper trading")
 
@@ -101,8 +113,16 @@ def run_paper_once(
 
     # Build a mini panel for signal generation (need history).
     hist_panel = panel.dropna(how="any")
-    if len(hist_panel) > strategy_cfg.lookback_days:
-        for signal in strat.generate_signals(hist_panel, hist_panel.index[-1], held):
+    hist_vol = volumes.reindex(hist_panel.index).fillna(0.0)
+    min_bars = (
+        strategy_cfg.midas_lookback
+        if (strategy_cfg.name or "").lower() == "midas"
+        else strategy_cfg.lookback_days
+    )
+    if len(hist_panel) > min_bars:
+        for signal in strat.generate_signals(
+            hist_panel, hist_panel.index[-1], held, volumes=hist_vol
+        ):
             if len(strat.open_positions) >= strategy_cfg.max_positions:
                 break
             pos = strat.open_from_signal(signal, asof, equity)

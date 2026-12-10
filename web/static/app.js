@@ -103,7 +103,7 @@ function renderFacts(data) {
   const bot = data.bot;
   const bt = data.backtest_metrics || {};
   const items = [
-    ["Strategy", bot.name],
+    ["Strategy", bot.name || "momentum"],
     ["Universe", (bot.universe || []).join(", ")],
     ["Poll", `${bot.poll_seconds}s`],
     ["Cycles", String(bot.cycles)],
@@ -166,6 +166,11 @@ async function refresh() {
   renderOpen(data.open_positions || []);
   renderClosed(data.closed_positions || []);
   renderFacts(data);
+
+  const sel = document.getElementById("sim-strategy");
+  if (sel && bot.name && [...sel.options].some((o) => o.value === bot.name)) {
+    sel.value = bot.name;
+  }
 }
 
 async function runCycle() {
@@ -190,7 +195,11 @@ function renderSimMetrics(payload) {
     return;
   }
   box.hidden = false;
-  status.textContent = `Simulation ${payload.start || "—"} → ${payload.end || "—"} · ran ${
+  const strat = payload.strategy || "momentum";
+  if (document.getElementById("sim-strategy")) {
+    document.getElementById("sim-strategy").value = strat;
+  }
+  status.textContent = `${strat} · ${payload.start || "—"} → ${payload.end || "—"} · ran ${
     payload.ran_at ? new Date(payload.ran_at).toLocaleString() : "earlier"
   }`;
   const cards = [
@@ -238,14 +247,15 @@ async function runSimulation(event) {
   const status = document.getElementById("sim-status");
   const start = document.getElementById("sim-start").value;
   const end = document.getElementById("sim-end").value;
+  const strategy = document.getElementById("sim-strategy").value;
   btn.disabled = true;
   btn.textContent = "Simulating…";
-  status.textContent = "Running on historical data — this can take 1–3 minutes…";
+  status.textContent = `Running ${strategy} on historical data — this can take 1–3 minutes…`;
   try {
     const res = await fetch("/api/backtest", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ start, end, seed_chart: true }),
+      body: JSON.stringify({ start, end, strategy, seed_chart: true }),
     });
     const data = await res.json();
     if (!res.ok || !data.ok) {

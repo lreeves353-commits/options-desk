@@ -15,9 +15,12 @@ universe:
   - TSLA
 
 strategy:
-  name: momentum_bull_call_spread
+  # momentum | midas  (UI dropdown can override for simulations)
+  name: momentum
   lookback_days: 20
   momentum_threshold: 0.03          # require ~3%+ 20-day return
+  midas_lookback: 60                # MIDAS swing-low anchor window
+  midas_touch_pct: 0.015            # how close price must tag support
   dte_target: 30                     # days to expiration target
   long_delta: 0.55                   # buy ~ATM/slightly ITM call
   short_delta: 0.30                  # sell OTM call (cap)

@@ -8,7 +8,13 @@ from typing import Any
 
 import pandas as pd
 
+from .midas import midas_bounce_score
 from .options_pricing import make_quote, strike_for_delta
+
+STRATEGY_CHOICES = (
+    ("momentum", "Momentum debit spreads"),
+    ("midas", "MIDAS support bounce"),
+)
 
 
 @dataclass
@@ -51,8 +57,11 @@ class Signal:
 
 @dataclass
 class StrategyConfig:
+    name: str = "momentum"  # momentum | midas
     lookback_days: int = 20
     momentum_threshold: float = 0.03
+    midas_lookback: int = 60
+    midas_touch_pct: float = 0.015
     dte_target: int = 30
     long_delta: float = 0.55
     short_delta: float = 0.30
@@ -90,18 +99,43 @@ class MomentumBullCallSpread:
             return None
         return float(now / past - 1.0)
 
+    def _score_symbol(
+        self,
+        symbol: str,
+        panel: pd.DataFrame,
+        asof: pd.Timestamp,
+        volumes: pd.DataFrame | None,
+    ) -> float | None:
+        mode = (self.cfg.name or "momentum").lower()
+        if mode == "midas":
+            if volumes is None or symbol not in volumes.columns:
+                return None
+            closes = panel[symbol].loc[:asof].dropna()
+            vols = volumes[symbol].reindex(closes.index).fillna(0.0)
+            return midas_bounce_score(
+                closes,
+                vols,
+                lookback=self.cfg.midas_lookback,
+                touch_pct=self.cfg.midas_touch_pct,
+            )
+        mom = self.momentum(panel[symbol], asof)
+        if mom is None or mom < self.cfg.momentum_threshold:
+            return None
+        return mom
+
     def generate_signals(
         self,
         panel: pd.DataFrame,
         asof: pd.Timestamp,
         held: set[str],
+        volumes: pd.DataFrame | None = None,
     ) -> list[Signal]:
         signals: list[Signal] = []
         for symbol in panel.columns:
             if symbol in held:
                 continue
-            mom = self.momentum(panel[symbol], asof)
-            if mom is None or mom < self.cfg.momentum_threshold:
+            score = self._score_symbol(symbol, panel, asof, volumes)
+            if score is None:
                 continue
 
             spot = float(panel.loc[asof, symbol])
@@ -155,7 +189,7 @@ class MomentumBullCallSpread:
             signals.append(
                 Signal(
                     underlying=symbol,
-                    momentum=mom,
+                    momentum=score,
                     long_strike=long_k,
                     short_strike=short_k,
                     dte=self.cfg.dte_target,

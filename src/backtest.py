@@ -8,7 +8,7 @@ from datetime import date
 import numpy as np
 import pandas as pd
 
-from .market_data import aligned_close_panel, load_universe
+from .market_data import aligned_close_panel, aligned_volume_panel, load_universe
 from .strategy import MomentumBullCallSpread, StrategyConfig
 
 
@@ -60,6 +60,7 @@ def run_backtest(
 ) -> BacktestResult:
     histories = load_universe(symbols, start, end)
     panel = aligned_close_panel(histories)
+    volumes = aligned_volume_panel(histories).reindex(panel.index).fillna(0.0)
     if panel.empty:
         raise ValueError("No overlapping price history for universe")
 
@@ -88,7 +89,7 @@ def run_backtest(
                 mtm += strat.mark_spread(pos, spot, asof) * 100.0 * pos.contracts
             equity = cash + mtm
 
-            for signal in strat.generate_signals(panel, ts, held):
+            for signal in strat.generate_signals(panel, ts, held, volumes=volumes):
                 if len(strat.open_positions) >= strategy_cfg.max_positions:
                     break
                 # Refresh equity after each potential fill.

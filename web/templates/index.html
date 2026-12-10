@@ -52,6 +52,13 @@
       </div>
       <form id="sim-form" class="sim-form">
         <label>
+          Strategy
+          <select id="sim-strategy" name="strategy">
+            <option value="momentum">Momentum debit spreads</option>
+            <option value="midas">MIDAS support bounce</option>
+          </select>
+        </label>
+        <label>
           Start
           <input type="date" id="sim-start" name="start" value="2023-01-01" required />
         </label>

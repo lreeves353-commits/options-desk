@@ -34,11 +34,15 @@ def load_config(path: str) -> dict:
         return yaml.safe_load(f)
 
 
-def strategy_from_config(cfg: dict) -> StrategyConfig:
+def strategy_from_config(cfg: dict, override: str | None = None) -> StrategyConfig:
     s = cfg["strategy"]
+    name = (override or s.get("name") or "momentum").lower()
     return StrategyConfig(
+        name=name,
         lookback_days=s["lookback_days"],
         momentum_threshold=s["momentum_threshold"],
+        midas_lookback=int(s.get("midas_lookback", 60)),
+        midas_touch_pct=float(s.get("midas_touch_pct", 0.015)),
         dte_target=s["dte_target"],
         long_delta=s["long_delta"],
         short_delta=s["short_delta"],
