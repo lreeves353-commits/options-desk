@@ -1,11 +1,11 @@
 # Paper options bot
 
-Defined-risk **bull call debit spreads** on liquid names, sized with fixed risk caps. Options in the backtest are **synthetic** (Black–Scholes on underlying history) so you can run without a paid options data feed.
+Defined-risk **call and put debit spreads** on liquid names, sized with fixed risk caps. Options in the backtest are **synthetic** (Black–Scholes on underlying history) so you can run without a paid options data feed.
 
 ## Strategy
 
-1. Rank tickers by 20-day momentum.
-2. If momentum ≥ threshold, buy a ~0.55Δ call and sell a ~0.30Δ call (~30 DTE).
+1. Rank tickers by 20-day momentum (or MIDAS support/resistance).
+2. Bullish → buy ~0.55Δ / sell ~0.30Δ **call** spread; bearish → same deltas as a **put** debit spread (~30 DTE).
 3. Risk ≤ 5% of equity per trade, ≤ 20% open debit risk.
 4. Exit at +50% / −50% of debit paid, or inside 7 DTE.
 

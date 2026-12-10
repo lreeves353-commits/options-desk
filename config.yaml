@@ -1,4 +1,4 @@
-# Paper options bot — defined-risk bull call debit spreads
+# Paper options bot — defined-risk call + put debit spreads
 starting_capital: 10000
 risk_free_rate: 0.045
 
@@ -16,14 +16,15 @@ universe:
 
 strategy:
   # momentum | midas  (UI dropdown can override for simulations)
+  # Both modes trade bull call spreads and bear put spreads.
   name: momentum
   lookback_days: 20
-  momentum_threshold: 0.03          # require ~3%+ 20-day return
-  midas_lookback: 60                # MIDAS swing-low anchor window
-  midas_touch_pct: 0.015            # how close price must tag support
+  momentum_threshold: 0.03          # |20d return| ≥ 3% → call if +, put if −
+  midas_lookback: 60                # MIDAS swing anchor window
+  midas_touch_pct: 0.015            # how close price must tag S/R
   dte_target: 30                     # days to expiration target
-  long_delta: 0.55                   # buy ~ATM/slightly ITM call
-  short_delta: 0.30                  # sell OTM call (cap)
+  long_delta: 0.55                   # buy ~ATM/slightly ITM leg
+  short_delta: 0.30                  # sell OTM leg (cap risk)
   max_positions: 4
   risk_per_trade_pct: 0.05           # max 5% of equity per spread debit
   max_portfolio_risk_pct: 0.20       # max 20% of equity in open debit

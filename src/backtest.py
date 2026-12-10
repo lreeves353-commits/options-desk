@@ -1,4 +1,4 @@
-"""Event-driven backtest for momentum bull-call debit spreads."""
+"""Event-driven backtest for call and put debit spreads."""
 
 from __future__ import annotations
 
@@ -143,6 +143,7 @@ def run_backtest(
             {
                 "id": p.id,
                 "underlying": p.underlying,
+                "spread_type": p.spread_type,
                 "opened_on": p.opened_on,
                 "closed_on": p.closed_on,
                 "long_strike": p.long_call.strike,

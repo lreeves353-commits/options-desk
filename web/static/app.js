@@ -56,10 +56,20 @@ function ensureChart(labels, values) {
   });
 }
 
+function spreadTypeLabel(row) {
+  const raw =
+    row.spread_type ||
+    row.long_call?.right ||
+    (row.long_call?.right === "P" ? "put" : "call");
+  const t = String(raw).toLowerCase();
+  if (t === "p" || t === "put") return "Put";
+  return "Call";
+}
+
 function renderOpen(rows) {
   const body = document.getElementById("open-body");
   if (!rows.length) {
-    body.innerHTML = `<tr><td colspan="6" class="empty">No open spreads</td></tr>`;
+    body.innerHTML = `<tr><td colspan="7" class="empty">No open spreads</td></tr>`;
     return;
   }
   body.innerHTML = rows
@@ -69,6 +79,7 @@ function renderOpen(rows) {
       return `<tr>
         <td>${p.id}</td>
         <td>${p.underlying}</td>
+        <td>${spreadTypeLabel(p)}</td>
         <td>${spread}</td>
         <td>${p.contracts}</td>
         <td>${money(p.debit_paid)}</td>
@@ -81,7 +92,7 @@ function renderOpen(rows) {
 function renderClosed(rows) {
   const body = document.getElementById("closed-body");
   if (!rows.length) {
-    body.innerHTML = `<tr><td colspan="5" class="empty">No closed trades yet</td></tr>`;
+    body.innerHTML = `<tr><td colspan="6" class="empty">No closed trades yet</td></tr>`;
     return;
   }
   body.innerHTML = rows
@@ -91,6 +102,7 @@ function renderClosed(rows) {
       return `<tr>
         <td>${t.id}</td>
         <td>${t.underlying}</td>
+        <td>${spreadTypeLabel(t)}</td>
         <td class="${cls}">${money(pnl)}</td>
         <td>${t.exit_reason || "—"}</td>
         <td>${t.closed_on || "—"}</td>

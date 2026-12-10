@@ -54,8 +54,8 @@
         <label>
           Strategy
           <select id="sim-strategy" name="strategy">
-            <option value="momentum">Momentum debit spreads</option>
-            <option value="midas">MIDAS support bounce</option>
+            <option value="momentum">Momentum call + put spreads</option>
+            <option value="midas">MIDAS call + put spreads</option>
           </select>
         </label>
         <label>
@@ -92,6 +92,7 @@
               <tr>
                 <th>ID</th>
                 <th>Ticker</th>
+                <th>Type</th>
                 <th>Spread</th>
                 <th>Qty</th>
                 <th>Debit</th>
@@ -99,7 +100,7 @@
               </tr>
             </thead>
             <tbody id="open-body">
-              <tr><td colspan="6" class="empty">No open spreads</td></tr>
+              <tr><td colspan="7" class="empty">No open spreads</td></tr>
             </tbody>
           </table>
         </div>
@@ -115,13 +116,14 @@
               <tr>
                 <th>ID</th>
                 <th>Ticker</th>
+                <th>Type</th>
                 <th>P&amp;L</th>
                 <th>Reason</th>
                 <th>Closed</th>
               </tr>
             </thead>
             <tbody id="closed-body">
-              <tr><td colspan="5" class="empty">No closed trades yet</td></tr>
+              <tr><td colspan="6" class="empty">No closed trades yet</td></tr>
             </tbody>
           </table>
         </div>

@@ -1,4 +1,4 @@
-"""MIDAS (volume-weighted support) helpers for daily charts."""
+"""MIDAS (volume-weighted support/resistance) helpers for daily charts."""
 
 from __future__ import annotations
 
@@ -6,11 +6,8 @@ import numpy as np
 import pandas as pd
 
 
-def midas_support_from_anchor(close: pd.Series, volume: pd.Series, anchor_idx: int) -> pd.Series:
-    """
-    Classic MIDAS support curve from an anchor bar index.
-    Uses close as price proxy and cumulative volume from the anchor.
-    """
+def midas_curve_from_anchor(close: pd.Series, volume: pd.Series, anchor_idx: int) -> pd.Series:
+    """VWAP-style MIDAS curve from an anchor bar index."""
     n = len(close)
     out = np.full(n, np.nan, dtype=float)
     if anchor_idx < 0 or anchor_idx >= n:
@@ -33,52 +30,88 @@ def midas_support_from_anchor(close: pd.Series, volume: pd.Series, anchor_idx: i
 
 
 def find_swing_low_anchor(close: pd.Series, lookback: int = 60) -> int:
-    """Anchor at the lowest close in the lookback window (excluding the last bar)."""
     hist = close.dropna()
     if len(hist) < max(lookback, 10):
         return 0
     window = hist.iloc[-(lookback + 1) : -1]
     if window.empty:
         return max(len(hist) - lookback, 0)
-    # Position in the full series
-    anchor_label = window.idxmin()
-    return int(close.index.get_loc(anchor_label))
+    return int(close.index.get_loc(window.idxmin()))
 
 
-def midas_bounce_score(
+def find_swing_high_anchor(close: pd.Series, lookback: int = 60) -> int:
+    hist = close.dropna()
+    if len(hist) < max(lookback, 10):
+        return 0
+    window = hist.iloc[-(lookback + 1) : -1]
+    if window.empty:
+        return max(len(hist) - lookback, 0)
+    return int(close.index.get_loc(window.idxmax()))
+
+
+def midas_support_bounce_score(
     close: pd.Series,
     volume: pd.Series,
     lookback: int = 60,
     touch_pct: float = 0.015,
 ) -> float | None:
-    """
-    Positive score if the latest bar looks like a bounce off MIDAS support.
-    Returns None when no signal.
-    """
+    """Bullish: bounce off MIDAS support → call spreads."""
     close = close.dropna()
     volume = volume.reindex(close.index).fillna(0.0)
     if len(close) < max(lookback, 15):
         return None
 
-    anchor = find_swing_low_anchor(close, lookback=lookback)
-    curve = midas_support_from_anchor(close, volume, anchor)
+    curve = midas_curve_from_anchor(close, volume, find_swing_low_anchor(close, lookback))
     if len(curve.dropna()) < 5:
         return None
 
-    c0 = float(close.iloc[-1])
-    c1 = float(close.iloc[-2])
-    m0 = float(curve.iloc[-1])
-    m1 = float(curve.iloc[-2])
+    c0, c1 = float(close.iloc[-1]), float(close.iloc[-2])
+    m0, m1 = float(curve.iloc[-1]), float(curve.iloc[-2])
     if not all(np.isfinite(x) for x in (c0, c1, m0, m1)) or m0 <= 0 or m1 <= 0:
         return None
 
-    # Prior bar tagged/near support; current bar turns up and holds above support.
-    near_support = abs(c1 - m1) / m1 <= touch_pct or c1 <= m1 * (1 + touch_pct)
-    turned_up = c0 > c1 and c0 >= m0
-    not_broken = c0 >= m0 * (1 - touch_pct * 0.5)
-    if not (near_support and turned_up and not_broken):
+    near = abs(c1 - m1) / m1 <= touch_pct or c1 <= m1 * (1 + touch_pct)
+    turn_up = c0 > c1 and c0 >= m0
+    holds = c0 >= m0 * (1 - touch_pct * 0.5)
+    if not (near and turn_up and holds):
         return None
 
     bounce = (c0 - c1) / c1
     proximity = 1.0 - min(abs(c1 - m1) / m1, touch_pct) / touch_pct
     return float(bounce * 100.0 + proximity)
+
+
+def midas_resistance_reject_score(
+    close: pd.Series,
+    volume: pd.Series,
+    lookback: int = 60,
+    touch_pct: float = 0.015,
+) -> float | None:
+    """Bearish: reject off MIDAS resistance → put spreads."""
+    close = close.dropna()
+    volume = volume.reindex(close.index).fillna(0.0)
+    if len(close) < max(lookback, 15):
+        return None
+
+    curve = midas_curve_from_anchor(close, volume, find_swing_high_anchor(close, lookback))
+    if len(curve.dropna()) < 5:
+        return None
+
+    c0, c1 = float(close.iloc[-1]), float(close.iloc[-2])
+    m0, m1 = float(curve.iloc[-1]), float(curve.iloc[-2])
+    if not all(np.isfinite(x) for x in (c0, c1, m0, m1)) or m0 <= 0 or m1 <= 0:
+        return None
+
+    near = abs(c1 - m1) / m1 <= touch_pct or c1 >= m1 * (1 - touch_pct)
+    turn_down = c0 < c1 and c0 <= m0
+    holds = c0 <= m0 * (1 + touch_pct * 0.5)
+    if not (near and turn_down and holds):
+        return None
+
+    drop = (c1 - c0) / c1
+    proximity = 1.0 - min(abs(c1 - m1) / m1, touch_pct) / touch_pct
+    return float(drop * 100.0 + proximity)
+
+
+# Back-compat alias
+midas_bounce_score = midas_support_bounce_score

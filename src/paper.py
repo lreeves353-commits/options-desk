@@ -71,16 +71,21 @@ def run_paper_once(
     from .strategy import Position, SpreadLeg
 
     for raw in state.get("open_positions", []):
+        long_leg = SpreadLeg(**raw["long_call"])
+        spread_type = raw.get("spread_type") or (
+            "put" if long_leg.right == "P" else "call"
+        )
         strat.positions.append(
             Position(
                 id=raw["id"],
                 underlying=raw["underlying"],
                 opened_on=date.fromisoformat(raw["opened_on"]),
-                long_call=SpreadLeg(**raw["long_call"]),
+                long_call=long_leg,
                 short_call=SpreadLeg(**raw["short_call"]),
                 contracts=raw["contracts"],
                 debit_paid=raw["debit_paid"],
                 max_risk=raw["max_risk"],
+                spread_type=spread_type,
                 status="open",
             )
         )
@@ -134,8 +139,9 @@ def run_paper_once(
                 continue
             cash -= cost
             held.add(pos.underlying)
+            kind = (pos.spread_type or "call").upper()
             actions.append(
-                f"OPEN {pos.id} {pos.underlying} "
+                f"OPEN {pos.id} {pos.underlying} {kind} "
                 f"{pos.long_call.strike}/{pos.short_call.strike} "
                 f"x{pos.contracts} debit={pos.debit_paid:.2f}"
             )
@@ -152,6 +158,7 @@ def run_paper_once(
                 "id": pos.id,
                 "underlying": pos.underlying,
                 "opened_on": pos.opened_on.isoformat(),
+                "spread_type": pos.spread_type,
                 "long_call": pos.long_call.__dict__,
                 "short_call": pos.short_call.__dict__,
                 "contracts": pos.contracts,
@@ -165,6 +172,7 @@ def run_paper_once(
         {
             "id": p.id,
             "underlying": p.underlying,
+            "spread_type": p.spread_type,
             "pnl": p.pnl,
             "exit_reason": p.exit_reason,
             "closed_on": p.closed_on.isoformat() if p.closed_on else None,
@@ -204,7 +212,7 @@ def run_paper_once(
     return snapshot
 
 
-def preview_chain(symbol: str, cfg: StrategyConfig) -> dict:
+def preview_chain(symbol: str, cfg: StrategyConfig, spread_type: str = "call") -> dict:
     """Helper: show the synthetic strikes the bot would use today."""
     t = yf.Ticker(symbol)
     hist = t.history(period="5d")
@@ -212,19 +220,29 @@ def preview_chain(symbol: str, cfg: StrategyConfig) -> dict:
         raise ValueError(f"No spot for {symbol}")
     spot = float(hist["Close"].iloc[-1])
     step = 1.0 if spot >= 50 else 0.5
+    right = "C" if spread_type == "call" else "P"
     long_k = strike_for_delta(
-        spot, cfg.long_delta, cfg.dte_target, cfg.risk_free_rate, cfg.iv_annual, "C", step
+        spot, cfg.long_delta, cfg.dte_target, cfg.risk_free_rate, cfg.iv_annual, right, step
     )
     short_k = strike_for_delta(
-        spot, cfg.short_delta, cfg.dte_target, cfg.risk_free_rate, cfg.iv_annual, "C", step
+        spot, cfg.short_delta, cfg.dte_target, cfg.risk_free_rate, cfg.iv_annual, right, step
     )
-    if short_k <= long_k:
-        short_k = long_k + step
-    long_q = make_quote(symbol, spot, long_k, cfg.dte_target, cfg.risk_free_rate, cfg.iv_annual, "C", cfg.bid_ask_spread_pct)
-    short_q = make_quote(symbol, spot, short_k, cfg.dte_target, cfg.risk_free_rate, cfg.iv_annual, "C", cfg.bid_ask_spread_pct)
+    if right == "C":
+        if short_k <= long_k:
+            short_k = long_k + step
+    else:
+        if long_k <= short_k:
+            long_k = short_k + step
+    long_q = make_quote(
+        symbol, spot, long_k, cfg.dte_target, cfg.risk_free_rate, cfg.iv_annual, right, cfg.bid_ask_spread_pct
+    )
+    short_q = make_quote(
+        symbol, spot, short_k, cfg.dte_target, cfg.risk_free_rate, cfg.iv_annual, right, cfg.bid_ask_spread_pct
+    )
     return {
         "symbol": symbol,
         "spot": spot,
+        "spread_type": spread_type,
         "long": long_q.__dict__,
         "short": short_q.__dict__,
         "debit_ask": long_q.ask - short_q.bid,

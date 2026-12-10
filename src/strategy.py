@@ -1,19 +1,19 @@
-"""Momentum bull-call debit spread strategy (defined risk)."""
+"""Defined-risk debit spreads: bull calls and bear puts."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import date
 from typing import Any
 
 import pandas as pd
 
-from .midas import midas_bounce_score
+from .midas import midas_resistance_reject_score, midas_support_bounce_score
 from .options_pricing import make_quote, strike_for_delta
 
 STRATEGY_CHOICES = (
-    ("momentum", "Momentum debit spreads"),
-    ("midas", "MIDAS support bounce"),
+    ("momentum", "Momentum call + put spreads"),
+    ("midas", "MIDAS call + put spreads"),
 )
 
 
@@ -31,11 +31,13 @@ class Position:
     id: str
     underlying: str
     opened_on: date
+    # Kept as long_call/short_call for JSON compat; rights may be C or P.
     long_call: SpreadLeg
     short_call: SpreadLeg
     contracts: int
-    debit_paid: float  # per share
-    max_risk: float  # total dollars at risk (debit * 100 * contracts)
+    debit_paid: float
+    max_risk: float
+    spread_type: str = "call"  # call | put
     status: str = "open"
     closed_on: date | None = None
     exit_credit: float | None = None
@@ -46,13 +48,14 @@ class Position:
 @dataclass
 class Signal:
     underlying: str
-    momentum: float
+    momentum: float  # ranking score (always positive magnitude)
     long_strike: float
     short_strike: float
     dte: int
     debit_ask: float
     long_ask: float
     short_bid: float
+    spread_type: str = "call"  # call | put
 
 
 @dataclass
@@ -99,29 +102,113 @@ class MomentumBullCallSpread:
             return None
         return float(now / past - 1.0)
 
-    def _score_symbol(
+    def _biases(
         self,
         symbol: str,
         panel: pd.DataFrame,
         asof: pd.Timestamp,
         volumes: pd.DataFrame | None,
-    ) -> float | None:
+    ) -> list[tuple[str, float]]:
+        """Return list of (spread_type, score) candidates for a symbol."""
         mode = (self.cfg.name or "momentum").lower()
+        out: list[tuple[str, float]] = []
+
         if mode == "midas":
             if volumes is None or symbol not in volumes.columns:
-                return None
+                return out
             closes = panel[symbol].loc[:asof].dropna()
             vols = volumes[symbol].reindex(closes.index).fillna(0.0)
-            return midas_bounce_score(
-                closes,
-                vols,
-                lookback=self.cfg.midas_lookback,
-                touch_pct=self.cfg.midas_touch_pct,
+            bull = midas_support_bounce_score(
+                closes, vols, self.cfg.midas_lookback, self.cfg.midas_touch_pct
             )
+            bear = midas_resistance_reject_score(
+                closes, vols, self.cfg.midas_lookback, self.cfg.midas_touch_pct
+            )
+            if bull is not None:
+                out.append(("call", bull))
+            if bear is not None:
+                out.append(("put", bear))
+            return out
+
         mom = self.momentum(panel[symbol], asof)
-        if mom is None or mom < self.cfg.momentum_threshold:
+        if mom is None:
+            return out
+        if mom >= self.cfg.momentum_threshold:
+            out.append(("call", mom))
+        if mom <= -self.cfg.momentum_threshold:
+            out.append(("put", abs(mom)))
+        return out
+
+    def _build_debit_spread(
+        self,
+        symbol: str,
+        spot: float,
+        spread_type: str,
+        score: float,
+    ) -> Signal | None:
+        right = "C" if spread_type == "call" else "P"
+        step = 1.0 if spot >= 50 else 0.5
+        long_k = strike_for_delta(
+            spot,
+            self.cfg.long_delta,
+            self.cfg.dte_target,
+            self.cfg.risk_free_rate,
+            self.cfg.iv_annual,
+            right,
+            step,
+        )
+        short_k = strike_for_delta(
+            spot,
+            self.cfg.short_delta,
+            self.cfg.dte_target,
+            self.cfg.risk_free_rate,
+            self.cfg.iv_annual,
+            right,
+            step,
+        )
+        if right == "C":
+            if short_k <= long_k:
+                short_k = long_k + step
+        else:
+            # Bear put: long higher strike, short lower strike
+            if long_k <= short_k:
+                long_k = short_k + step
+
+        long_q = make_quote(
+            symbol,
+            spot,
+            long_k,
+            self.cfg.dte_target,
+            self.cfg.risk_free_rate,
+            self.cfg.iv_annual,
+            right,
+            self.cfg.bid_ask_spread_pct,
+        )
+        short_q = make_quote(
+            symbol,
+            spot,
+            short_k,
+            self.cfg.dte_target,
+            self.cfg.risk_free_rate,
+            self.cfg.iv_annual,
+            right,
+            self.cfg.bid_ask_spread_pct,
+        )
+        debit = long_q.ask - short_q.bid
+        width = abs(short_k - long_k)
+        if debit <= 0.05 or debit >= width:
             return None
-        return mom
+        return Signal(
+            underlying=symbol,
+            momentum=score,
+            long_strike=long_k,
+            short_strike=short_k,
+            dte=self.cfg.dte_target,
+            debit_ask=debit,
+            long_ask=long_q.ask,
+            short_bid=short_q.bid,
+            spread_type=spread_type,
+        )
 
     def generate_signals(
         self,
@@ -134,70 +221,14 @@ class MomentumBullCallSpread:
         for symbol in panel.columns:
             if symbol in held:
                 continue
-            score = self._score_symbol(symbol, panel, asof, volumes)
-            if score is None:
-                continue
-
             spot = float(panel.loc[asof, symbol])
-            step = 1.0 if spot >= 50 else 0.5
-            long_k = strike_for_delta(
-                spot,
-                self.cfg.long_delta,
-                self.cfg.dte_target,
-                self.cfg.risk_free_rate,
-                self.cfg.iv_annual,
-                "C",
-                step,
-            )
-            short_k = strike_for_delta(
-                spot,
-                self.cfg.short_delta,
-                self.cfg.dte_target,
-                self.cfg.risk_free_rate,
-                self.cfg.iv_annual,
-                "C",
-                step,
-            )
-            if short_k <= long_k:
-                short_k = long_k + step
-
-            long_q = make_quote(
-                symbol,
-                spot,
-                long_k,
-                self.cfg.dte_target,
-                self.cfg.risk_free_rate,
-                self.cfg.iv_annual,
-                "C",
-                self.cfg.bid_ask_spread_pct,
-            )
-            short_q = make_quote(
-                symbol,
-                spot,
-                short_k,
-                self.cfg.dte_target,
-                self.cfg.risk_free_rate,
-                self.cfg.iv_annual,
-                "C",
-                self.cfg.bid_ask_spread_pct,
-            )
-            debit = long_q.ask - short_q.bid
-            width = short_k - long_k
-            if debit <= 0.05 or debit >= width:
-                continue
-
-            signals.append(
-                Signal(
-                    underlying=symbol,
-                    momentum=score,
-                    long_strike=long_k,
-                    short_strike=short_k,
-                    dte=self.cfg.dte_target,
-                    debit_ask=debit,
-                    long_ask=long_q.ask,
-                    short_bid=short_q.bid,
-                )
-            )
+            candidates = self._biases(symbol, panel, asof, volumes)
+            candidates.sort(key=lambda x: x[1], reverse=True)
+            for spread_type, score in candidates:
+                sig = self._build_debit_spread(symbol, spot, spread_type, score)
+                if sig is not None:
+                    signals.append(sig)
+                    break  # one spread per underlying
 
         signals.sort(key=lambda s: s.momentum, reverse=True)
         return signals
@@ -218,20 +249,21 @@ class MomentumBullCallSpread:
         if contracts < 1:
             return None
 
+        right = "C" if signal.spread_type == "call" else "P"
         self._seq += 1
         pos = Position(
             id=f"P{self._seq:04d}",
             underlying=signal.underlying,
             opened_on=asof,
             long_call=SpreadLeg(
-                right="C",
+                right=right,
                 strike=signal.long_strike,
                 side="buy",
                 entry_price=signal.long_ask,
                 dte_at_entry=signal.dte,
             ),
             short_call=SpreadLeg(
-                right="C",
+                right=right,
                 strike=signal.short_strike,
                 side="sell",
                 entry_price=signal.short_bid,
@@ -240,14 +272,16 @@ class MomentumBullCallSpread:
             contracts=contracts,
             debit_paid=signal.debit_ask,
             max_risk=signal.debit_ask * 100.0 * contracts,
+            spread_type=signal.spread_type,
         )
         self.positions.append(pos)
         return pos
 
     def mark_spread(self, pos: Position, spot: float, asof: date) -> float:
-        """Return mid debit to close (what we'd pay/receive as credit when closing)."""
+        """Net credit to close the debit spread."""
         elapsed = (asof - pos.opened_on).days
         dte = max(pos.long_call.dte_at_entry - elapsed, 0)
+        right = pos.long_call.right or ("C" if pos.spread_type == "call" else "P")
         long_q = make_quote(
             pos.underlying,
             spot,
@@ -255,7 +289,7 @@ class MomentumBullCallSpread:
             dte,
             self.cfg.risk_free_rate,
             self.cfg.iv_annual,
-            "C",
+            right,
             self.cfg.bid_ask_spread_pct,
         )
         short_q = make_quote(
@@ -265,10 +299,9 @@ class MomentumBullCallSpread:
             dte,
             self.cfg.risk_free_rate,
             self.cfg.iv_annual,
-            "C",
+            right,
             self.cfg.bid_ask_spread_pct,
         )
-        # Closing: sell long at bid, buy short at ask → net credit
         return long_q.bid - short_q.ask
 
     def maybe_exit(self, pos: Position, spot: float, asof: date) -> bool:
@@ -300,11 +333,15 @@ class MomentumBullCallSpread:
 
     def to_dict(self) -> dict[str, Any]:
         return {
-            "positions": [p.__dict__ | {
-                "long_call": p.long_call.__dict__,
-                "short_call": p.short_call.__dict__,
-                "opened_on": p.opened_on.isoformat(),
-                "closed_on": p.closed_on.isoformat() if p.closed_on else None,
-            } for p in self.positions],
+            "positions": [
+                p.__dict__
+                | {
+                    "long_call": p.long_call.__dict__,
+                    "short_call": p.short_call.__dict__,
+                    "opened_on": p.opened_on.isoformat(),
+                    "closed_on": p.closed_on.isoformat() if p.closed_on else None,
+                }
+                for p in self.positions
+            ],
             "seq": self._seq,
         }

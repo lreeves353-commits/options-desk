@@ -65,7 +65,7 @@ def cmd_backtest(args: argparse.Namespace) -> None:
     start = args.start or bt["start"]
     end = args.end or bt["end"]
 
-    print(f"Backtesting momentum bull-call spreads  {start} → {end}")
+    print(f"Backtesting {strat_cfg.name} call+put debit spreads  {start} → {end}")
     print(f"Universe: {', '.join(cfg['universe'])}")
     print(f"Starting capital: ${cfg['starting_capital']:,.0f}\n")
 
