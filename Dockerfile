@@ -13,9 +13,8 @@ RUN pip install --upgrade pip && pip install -r requirements.txt
 COPY config.yaml run.py ./
 COPY src ./src
 COPY web ./web
-COPY output ./output
 
-RUN mkdir -p data
+RUN mkdir -p data output
 
 EXPOSE 8090
 
