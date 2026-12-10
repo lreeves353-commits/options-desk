@@ -14,7 +14,9 @@ from fastapi import FastAPI, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
+from pydantic import BaseModel, Field
 
+from src.backtest import run_backtest
 from src.history import load_equity_history, load_json, seed_from_backtest_csv
 from src.paper import run_paper_once
 from src.strategy import StrategyConfig
@@ -22,6 +24,7 @@ from src.strategy import StrategyConfig
 ROOT = Path(__file__).resolve().parent.parent
 CONFIG_PATH = ROOT / "config.yaml"
 WEB_DIR = Path(__file__).resolve().parent
+BACKTEST_CACHE = ROOT / "data" / "last_backtest.json"
 
 runtime: dict[str, Any] = {
     "started_at": None,
@@ -30,7 +33,17 @@ runtime: dict[str, Any] = {
     "cycles": 0,
     "running": False,
     "next_cycle_at": None,
+    "backtest_busy": False,
 }
+
+
+class BacktestRequest(BaseModel):
+    start: str | None = Field(default=None, description="YYYY-MM-DD")
+    end: str | None = Field(default=None, description="YYYY-MM-DD")
+    seed_chart: bool = Field(
+        default=True,
+        description="Replace the monitor equity chart with this simulation",
+    )
 
 
 def load_config() -> dict:
@@ -216,6 +229,104 @@ async def api_cycle():
         return JSONResponse({"ok": True, "snapshot": snap})
     except Exception as exc:  # noqa: BLE001
         return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+
+
+def _run_backtest_job(start: str | None, end: str | None, seed_chart: bool) -> dict[str, Any]:
+    cfg = load_config()
+    bt_cfg = cfg.get("backtest", {})
+    start_s = start or bt_cfg.get("start", "2023-01-01")
+    end_s = end or bt_cfg.get("end", "2025-12-01")
+    result = run_backtest(
+        symbols=cfg["universe"],
+        start=start_s,
+        end=end_s,
+        starting_capital=float(cfg["starting_capital"]),
+        strategy_cfg=strategy_from_config(cfg),
+        rebalance_every_n_days=int(bt_cfg.get("rebalance_every_n_days", 1)),
+    )
+
+    out_dir = ROOT / "output"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    result.equity_curve.to_csv(out_dir / "equity_curve.csv", header=True)
+    if not result.trades.empty:
+        result.trades.to_csv(out_dir / "trades.csv", index=False)
+    (out_dir / "metrics.json").write_text(json.dumps(result.metrics, indent=2))
+
+    equity_points = [
+        {
+            "ts": ts.isoformat() if hasattr(ts, "isoformat") else str(ts),
+            "equity": round(float(eq), 2),
+        }
+        for ts, eq in result.equity_curve.items()
+    ]
+    trades: list[dict[str, Any]] = []
+    if not result.trades.empty:
+        trades = json.loads(result.trades.tail(40).to_json(orient="records", date_format="iso"))
+
+    payload = {
+        "ok": True,
+        "ran_at": datetime.now(timezone.utc).isoformat(),
+        "start": start_s,
+        "end": end_s,
+        "metrics": result.metrics,
+        "equity_curve": equity_points,
+        "trades": trades,
+    }
+    BACKTEST_CACHE.parent.mkdir(parents=True, exist_ok=True)
+    BACKTEST_CACHE.write_text(json.dumps(payload, indent=2, default=str))
+
+    if seed_chart:
+        hist_path = ROOT / cfg["paper"].get("equity_history_file", "data/equity_history.jsonl")
+        hist_path.parent.mkdir(parents=True, exist_ok=True)
+        with hist_path.open("w") as out:
+            for point in equity_points:
+                out.write(
+                    json.dumps(
+                        {
+                            "ts": point["ts"],
+                            "equity": point["equity"],
+                            "cash": point["equity"],
+                            "open_positions": 0,
+                            "source": "backtest",
+                        }
+                    )
+                    + "\n"
+                )
+
+    return payload
+
+
+@app.get("/api/backtest")
+async def api_backtest_get():
+    cached = load_json(BACKTEST_CACHE, default=None)
+    if not cached:
+        metrics = load_json(ROOT / "output" / "metrics.json", default=None)
+        if not metrics:
+            return JSONResponse({"ok": False, "error": "No simulation yet"}, status_code=404)
+        return JSONResponse({"ok": True, "metrics": metrics, "equity_curve": [], "trades": []})
+    return JSONResponse(cached)
+
+
+@app.post("/api/backtest")
+async def api_backtest_run(body: BacktestRequest):
+    if runtime["backtest_busy"]:
+        return JSONResponse(
+            {"ok": False, "error": "A simulation is already running"},
+            status_code=409,
+        )
+    runtime["backtest_busy"] = True
+    try:
+        payload = await asyncio.to_thread(
+            _run_backtest_job,
+            body.start,
+            body.end,
+            body.seed_chart,
+        )
+        return JSONResponse(payload)
+    except Exception as exc:  # noqa: BLE001
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+    finally:
+        runtime["backtest_busy"] = False
 
 
 def main() -> None:

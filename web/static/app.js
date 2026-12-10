@@ -181,6 +181,89 @@ async function runCycle() {
   }
 }
 
+function renderSimMetrics(payload) {
+  const box = document.getElementById("sim-metrics");
+  const status = document.getElementById("sim-status");
+  const m = payload.metrics || {};
+  if (!Object.keys(m).length) {
+    box.hidden = true;
+    return;
+  }
+  box.hidden = false;
+  status.textContent = `Simulation ${payload.start || "—"} → ${payload.end || "—"} · ran ${
+    payload.ran_at ? new Date(payload.ran_at).toLocaleString() : "earlier"
+  }`;
+  const cards = [
+    ["Ending equity", money(m.ending_capital)],
+    ["Total return", pct(m.total_return_pct)],
+    ["CAGR", pct(m.cagr_pct)],
+    ["Max drawdown", `${Number(m.max_drawdown_pct).toFixed(2)}%`],
+    ["Sharpe", Number(m.sharpe).toFixed(2)],
+    ["Trades", String(Math.round(m.trades || 0))],
+    ["Win rate", `${Number(m.win_rate_pct).toFixed(1)}%`],
+  ];
+  box.innerHTML = cards
+    .map(
+      ([label, value]) =>
+        `<div class="metric"><span class="label">${label}</span><span class="value" style="font-size:1.1rem">${value}</span></div>`
+    )
+    .join("");
+
+  if (payload.equity_curve?.length) {
+    const labels = payload.equity_curve.map((h) => {
+      const d = new Date(h.ts);
+      return Number.isNaN(d.getTime()) ? h.ts : d.toLocaleDateString();
+    });
+    const values = payload.equity_curve.map((h) => h.equity);
+    ensureChart(labels, values);
+    document.getElementById("cycle-meta").textContent =
+      "Showing historical simulation equity curve";
+  }
+}
+
+async function loadLastSim() {
+  try {
+    const res = await fetch("/api/backtest");
+    if (!res.ok) return;
+    const data = await res.json();
+    if (data.ok) renderSimMetrics(data);
+  } catch {
+    /* ignore */
+  }
+}
+
+async function runSimulation(event) {
+  event.preventDefault();
+  const btn = document.getElementById("run-sim");
+  const status = document.getElementById("sim-status");
+  const start = document.getElementById("sim-start").value;
+  const end = document.getElementById("sim-end").value;
+  btn.disabled = true;
+  btn.textContent = "Simulating…";
+  status.textContent = "Running on historical data — this can take 1–3 minutes…";
+  try {
+    const res = await fetch("/api/backtest", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ start, end, seed_chart: true }),
+    });
+    const data = await res.json();
+    if (!res.ok || !data.ok) {
+      status.textContent = data.error || "Simulation failed";
+      return;
+    }
+    renderSimMetrics(data);
+    await refresh();
+  } catch (err) {
+    status.textContent = String(err);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Run simulation";
+  }
+}
+
 document.getElementById("run-cycle").addEventListener("click", runCycle);
+document.getElementById("sim-form").addEventListener("submit", runSimulation);
 refresh();
+loadLastSim();
 setInterval(refresh, 15000);

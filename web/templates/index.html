@@ -45,6 +45,26 @@
       </div>
     </section>
 
+    <section class="panel sim-panel" aria-label="Historical simulation">
+      <div class="panel-head">
+        <h2>Historical simulation</h2>
+        <p>Replay past prices with synthetic options</p>
+      </div>
+      <form id="sim-form" class="sim-form">
+        <label>
+          Start
+          <input type="date" id="sim-start" name="start" value="2023-01-01" required />
+        </label>
+        <label>
+          End
+          <input type="date" id="sim-end" name="end" value="2025-12-01" required />
+        </label>
+        <button type="submit" id="run-sim" class="btn">Run simulation</button>
+      </form>
+      <p id="sim-status" class="sim-status">Pick a date range, then run.</p>
+      <div class="sim-metrics" id="sim-metrics" hidden></div>
+    </section>
+
     <section class="chart-panel" aria-label="Equity curve">
       <div class="panel-head">
         <h2>Equity curve</h2>
