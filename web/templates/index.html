@@ -18,11 +18,39 @@
       <p class="brand">{{ title }}</p>
       <h1>Live paper monitor</h1>
     </div>
-    <div class="status-pill" id="status-pill">
-      <span class="pulse" id="pulse"></span>
-      <span id="status-text">connecting</span>
+    <div class="top-actions">
+      <div class="account-chip" id="account-chip">
+        <span id="account-label">Guest</span>
+        <button type="button" id="auth-open" class="btn ghost">Log in</button>
+        <button type="button" id="auth-logout" class="btn ghost" hidden>Log out</button>
+      </div>
+      <div class="status-pill" id="status-pill">
+        <span class="pulse" id="pulse"></span>
+        <span id="status-text">connecting</span>
+      </div>
     </div>
   </header>
+
+  <dialog id="auth-dialog" class="auth-dialog">
+    <form id="auth-form" method="dialog" class="auth-form">
+      <h2 id="auth-title">Log in</h2>
+      <p class="auth-hint">Create an account or sign in with email.</p>
+      <label>
+        Email
+        <input type="email" id="auth-email" name="email" autocomplete="username" required placeholder="you@example.com" />
+      </label>
+      <label>
+        Password
+        <input type="password" id="auth-password" name="password" autocomplete="current-password" required minlength="8" />
+      </label>
+      <p id="auth-error" class="error" hidden></p>
+      <div class="auth-actions">
+        <button type="submit" id="auth-submit" class="btn" value="login">Log in</button>
+        <button type="button" id="auth-register" class="btn ghost">Create account</button>
+        <button type="button" id="auth-cancel" class="btn ghost">Cancel</button>
+      </div>
+    </form>
+  </dialog>
 
   <main>
     <section class="hero-metrics" aria-label="Account">
@@ -241,6 +269,31 @@
         <p id="error-line" class="error" hidden></p>
       </div>
       <dl class="facts" id="facts"></dl>
+    </section>
+
+    <section class="panel" id="logs-panel" aria-label="Activity logs" hidden>
+      <div class="panel-head">
+        <h2>Activity logs</h2>
+        <button type="button" id="refresh-logs" class="btn">Refresh</button>
+      </div>
+      <p class="sim-status" id="logs-status">Admin-only · IP + login events</p>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Time</th>
+              <th>IP</th>
+              <th>Email</th>
+              <th>Action</th>
+              <th>Path</th>
+              <th>Status</th>
+            </tr>
+          </thead>
+          <tbody id="logs-body">
+            <tr><td colspan="6" class="empty">Sign in as admin to view logs</td></tr>
+          </tbody>
+        </table>
+      </div>
     </section>
   </main>
 </body>

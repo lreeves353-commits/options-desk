@@ -15,7 +15,21 @@ from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel, Field
+from starlette.middleware.base import BaseHTTPMiddleware
 
+from src.audit import log_event, recent_events
+from src.auth import (
+    COOKIE_NAME,
+    LOGS_ADMIN_EMAIL,
+    authenticate,
+    can_view_logs,
+    client_ip,
+    cookie_settings,
+    create_session,
+    create_user,
+    destroy_session,
+    session_user,
+)
 from src.backtest import (
     run_backtest,
     run_compare_backtests,
@@ -116,6 +130,55 @@ class MethodRequest(BaseModel):
         default=None,
         description="optional strategy ids for the chosen method",
     )
+
+
+class AuthRequest(BaseModel):
+    email: str = Field(min_length=5, max_length=120)
+    password: str = Field(min_length=8, max_length=128)
+
+
+def current_user(request: Request) -> dict[str, Any] | None:
+    return session_user(request.cookies.get(COOKIE_NAME))
+
+
+def require_user(request: Request) -> dict[str, Any] | JSONResponse:
+    user = current_user(request)
+    if user:
+        return user
+    return JSONResponse(
+        {"ok": False, "error": "Login required", "auth_required": True},
+        status_code=401,
+    )
+
+
+def require_logs_admin(request: Request) -> dict[str, Any] | JSONResponse:
+    """Activity logs (with IPs) are restricted to LOGS_ADMIN_EMAIL only."""
+    user = current_user(request)
+    if not user:
+        return JSONResponse(
+            {"ok": False, "error": "Login required", "auth_required": True},
+            status_code=401,
+        )
+    if not can_view_logs(user.get("email")):
+        log_event(
+            action="logs_denied",
+            ip=client_ip(request),
+            email=user.get("email"),
+            path="/api/logs",
+            method="GET",
+            status=403,
+        )
+        return JSONResponse(
+            {"ok": False, "error": "Logs are restricted to the admin account"},
+            status_code=403,
+        )
+    return user
+
+
+def _secure_cookie(request: Request) -> bool:
+    # Render terminates TLS; honor forwarded proto so cookies stay Secure in prod.
+    proto = (request.headers.get("x-forwarded-proto") or request.url.scheme or "").lower()
+    return proto == "https"
 
 
 def load_config() -> dict:
@@ -533,6 +596,35 @@ app.mount("/static", StaticFiles(directory=str(WEB_DIR / "static")), name="stati
 templates = Jinja2Templates(directory=str(WEB_DIR / "templates"))
 
 
+class AccessLogMiddleware(BaseHTTPMiddleware):
+    """Log API hits with client IP + logged-in username."""
+
+    async def dispatch(self, request: Request, call_next):
+        path = request.url.path
+        if not path.startswith("/api/"):
+            return await call_next(request)
+        # Health checks stay quiet.
+        if path in {"/api/health"}:
+            return await call_next(request)
+        response = await call_next(request)
+        try:
+            user = current_user(request)
+            log_event(
+                action="http",
+                ip=client_ip(request),
+                email=(user or {}).get("email"),
+                path=path,
+                method=request.method,
+                status=response.status_code,
+            )
+        except Exception:
+            pass
+        return response
+
+
+app.add_middleware(AccessLogMiddleware)
+
+
 @app.get("/", response_class=HTMLResponse)
 async def index(request: Request):
     cfg = load_config()
@@ -543,6 +635,127 @@ async def index(request: Request):
             "title": cfg.get("web", {}).get("title", "Options Desk"),
             "starting_capital": cfg["starting_capital"],
         },
+    )
+
+
+@app.post("/api/auth/register")
+async def api_auth_register(body: AuthRequest, request: Request):
+    ip = client_ip(request)
+    try:
+        user = create_user(body.email, body.password)
+    except ValueError as exc:
+        log_event(
+            action="register_failed",
+            ip=ip,
+            detail={"email": body.email, "error": str(exc)},
+        )
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+    token = create_session(user["email"], ip=ip)
+    log_event(
+        action="register",
+        ip=ip,
+        email=user["email"],
+        detail={"email": user["email"]},
+    )
+    resp = JSONResponse(
+        {
+            "ok": True,
+            "user": {
+                **user,
+                "can_view_logs": can_view_logs(user["email"]),
+            },
+        }
+    )
+    resp.set_cookie(value=token, **cookie_settings(secure=_secure_cookie(request)))
+    return resp
+
+
+@app.post("/api/auth/login")
+async def api_auth_login(body: AuthRequest, request: Request):
+    ip = client_ip(request)
+    user = authenticate(body.email, body.password)
+    if not user:
+        log_event(
+            action="login_failed",
+            ip=ip,
+            detail={"email": body.email},
+        )
+        return JSONResponse(
+            {"ok": False, "error": "Invalid email or password"},
+            status_code=401,
+        )
+    token = create_session(user["email"], ip=ip)
+    log_event(action="login", ip=ip, email=user["email"])
+    resp = JSONResponse(
+        {
+            "ok": True,
+            "user": {
+                **user,
+                "can_view_logs": can_view_logs(user["email"]),
+            },
+        }
+    )
+    resp.set_cookie(value=token, **cookie_settings(secure=_secure_cookie(request)))
+    return resp
+
+
+@app.post("/api/auth/logout")
+async def api_auth_logout(request: Request):
+    ip = client_ip(request)
+    user = current_user(request)
+    destroy_session(request.cookies.get(COOKIE_NAME))
+    log_event(
+        action="logout",
+        ip=ip,
+        email=(user or {}).get("email"),
+    )
+    resp = JSONResponse({"ok": True})
+    resp.delete_cookie(COOKIE_NAME, path="/")
+    return resp
+
+
+@app.get("/api/auth/me")
+async def api_auth_me(request: Request):
+    user = current_user(request)
+    if not user:
+        return JSONResponse({"ok": True, "authenticated": False, "user": None})
+    return JSONResponse(
+        {
+            "ok": True,
+            "authenticated": True,
+            "user": {
+                "email": user["email"],
+                "ip": client_ip(request),
+                "can_view_logs": can_view_logs(user.get("email")),
+            },
+        }
+    )
+
+
+@app.get("/api/logs")
+async def api_logs(request: Request, limit: int = 100):
+    """IP/activity logs — admin email only (lreeves353@hotmail.com)."""
+    auth = require_logs_admin(request)
+    if isinstance(auth, JSONResponse):
+        return auth
+    rows = recent_events(limit=limit)
+    log_event(
+        action="logs_view",
+        ip=client_ip(request),
+        email=auth["email"],
+        path="/api/logs",
+        method="GET",
+        status=200,
+        detail={"count": len(rows)},
+    )
+    return JSONResponse(
+        {
+            "ok": True,
+            "ip": client_ip(request),
+            "email": auth["email"],
+            "admin": LOGS_ADMIN_EMAIL,
+            "events": rows,
+        }
     )
 
 

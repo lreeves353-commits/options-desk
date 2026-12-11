@@ -18,6 +18,114 @@ let currentMethod = "options";
 let optionsChoices = [];
 let dayChoices = [];
 let methodSwitching = false;
+let currentUser = null;
+
+function setAccountUi(user) {
+  currentUser = user;
+  const label = document.getElementById("account-label");
+  const openBtn = document.getElementById("auth-open");
+  const logoutBtn = document.getElementById("auth-logout");
+  const logsPanel = document.getElementById("logs-panel");
+  if (label) label.textContent = user?.email || "Guest";
+  if (openBtn) openBtn.hidden = Boolean(user);
+  if (logoutBtn) logoutBtn.hidden = !user;
+  if (logsPanel) {
+    const show = Boolean(user?.can_view_logs);
+    logsPanel.hidden = !show;
+    if (show) loadLogs();
+  }
+}
+
+async function refreshAuth() {
+  try {
+    const res = await fetch("/api/auth/me", { credentials: "same-origin" });
+    const data = await res.json();
+    setAccountUi(data.authenticated ? data.user : null);
+  } catch {
+    setAccountUi(null);
+  }
+}
+
+async function submitAuth(mode) {
+  const email = document.getElementById("auth-email")?.value?.trim() || "";
+  const password = document.getElementById("auth-password")?.value || "";
+  const err = document.getElementById("auth-error");
+  if (err) {
+    err.hidden = true;
+    err.textContent = "";
+  }
+  const path = mode === "register" ? "/api/auth/register" : "/api/auth/login";
+  try {
+    const res = await fetch(path, {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ email, password }),
+    });
+    const data = await res.json();
+    if (!res.ok || !data.ok) {
+      if (err) {
+        err.textContent = data.error || "Auth failed";
+        err.hidden = false;
+      }
+      return;
+    }
+    document.getElementById("auth-dialog")?.close();
+    setAccountUi(data.user || null);
+  } catch (e) {
+    if (err) {
+      err.textContent = String(e);
+      err.hidden = false;
+    }
+  }
+}
+
+async function logout() {
+  await fetch("/api/auth/logout", { method: "POST", credentials: "same-origin" });
+  setAccountUi(null);
+}
+
+async function loadLogs() {
+  const body = document.getElementById("logs-body");
+  const status = document.getElementById("logs-status");
+  if (!body) return;
+  if (!currentUser?.can_view_logs) {
+    body.innerHTML = `<tr><td colspan="6" class="empty">Admin only</td></tr>`;
+    return;
+  }
+  try {
+    const res = await fetch("/api/logs?limit=150", { credentials: "same-origin" });
+    const data = await res.json();
+    if (!res.ok || !data.ok) {
+      body.innerHTML = `<tr><td colspan="6" class="empty">${data.error || "Denied"}</td></tr>`;
+      if (status) status.textContent = data.error || "Could not load logs";
+      return;
+    }
+    if (status) {
+      status.textContent = `Your IP ${data.ip || "—"} · ${data.events?.length || 0} events · admin ${data.admin || ""}`;
+    }
+    const rows = data.events || [];
+    if (!rows.length) {
+      body.innerHTML = `<tr><td colspan="6" class="empty">No events yet</td></tr>`;
+      return;
+    }
+    body.innerHTML = rows
+      .map((row) => {
+        const ts = String(row.ts || "").replace("T", " ").slice(0, 19);
+        return `<tr>
+          <td>${ts}</td>
+          <td>${row.ip || "—"}</td>
+          <td>${row.email || row.username || "—"}</td>
+          <td>${row.action || "—"}</td>
+          <td>${row.path || "—"}</td>
+          <td>${row.status ?? "—"}</td>
+        </tr>`;
+      })
+      .join("");
+  } catch (e) {
+    body.innerHTML = `<tr><td colspan="6" class="empty">${String(e)}</td></tr>`;
+  }
+}
 
 function normalizeTicker(raw) {
   return String(raw || "")
@@ -903,6 +1011,31 @@ document.getElementById("universe-save")?.addEventListener("click", () => {
 });
 const metricsBtn = document.getElementById("refresh-metrics");
 if (metricsBtn) metricsBtn.addEventListener("click", loadMetrics);
+
+document.getElementById("auth-open")?.addEventListener("click", () => {
+  const dlg = document.getElementById("auth-dialog");
+  const err = document.getElementById("auth-error");
+  if (err) err.hidden = true;
+  dlg?.showModal();
+});
+document.getElementById("auth-cancel")?.addEventListener("click", () => {
+  document.getElementById("auth-dialog")?.close();
+});
+document.getElementById("auth-form")?.addEventListener("submit", (event) => {
+  event.preventDefault();
+  submitAuth("login");
+});
+document.getElementById("auth-register")?.addEventListener("click", () => {
+  submitAuth("register");
+});
+document.getElementById("auth-logout")?.addEventListener("click", () => {
+  logout();
+});
+document.getElementById("refresh-logs")?.addEventListener("click", () => {
+  loadLogs();
+});
+
+refreshAuth();
 refresh();
 loadLastSim();
 loadMetrics();
