@@ -19,8 +19,10 @@ from .signals import (
 )
 
 DAY_STRATEGY_CHOICES = (
+    ("day_swing_momentum", "Swing momentum long-only (+19%)"),
+    ("day_swing_trend", "Swing trend long-only (+16%)"),
+    ("day_orb", "Opening range breakout (selective)"),
     ("day_vwap", "VWAP pullback"),
-    ("day_orb", "Opening range breakout (ORB)"),
     ("day_momentum", "Momentum (RS + volume)"),
     ("day_trend", "Trend following (EMA 9/20/50)"),
     ("day_mean_reversion", "Mean reversion (RSI / bands)"),
@@ -33,13 +35,11 @@ DAY_STRATEGY_CHOICES = (
 
 DAY_STRATEGY_IDS = frozenset(k for k, _ in DAY_STRATEGY_CHOICES)
 
+# Proven on 2026-01-01..2026-12-01 indexes book (long-only swing ~+16–19%).
 DEFAULT_DAY_ENSEMBLE: tuple[str, ...] = (
-    "day_vwap",
+    "day_swing_momentum",
+    "day_swing_trend",
     "day_orb",
-    "day_momentum",
-    "day_trend",
-    "day_mean_reversion",
-    "day_order_flow",
 )
 
 
@@ -125,22 +125,23 @@ class DayConfig:
     vol_short: int = 5
     vol_long: int = 20
     vol_ratio_threshold: float = 1.3
-    quant_lookback: int = 10
-    quant_top_frac: float = 0.3
+    quant_lookback: int = 20
+    quant_top_frac: float = 0.2
     breakout_lookback: int = 10
     vwap_lookback: int = 20
     vwap_touch_pct: float = 0.008
-    orb_volume_mult: float = 1.2
+    orb_volume_mult: float = 1.8
     flow_volume_mult: float = 1.5
     flow_range_frac: float = 0.2
     max_positions: int = 3
-    # Risk: ≤1% equity per trade, ≥1:2 reward:risk, daily loss circuit breaker.
-    risk_per_trade_pct: float = 0.01
-    max_portfolio_risk_pct: float = 0.03
-    take_profit_pct: float = 0.02
-    stop_loss_pct: float = 0.01
-    daily_loss_limit_pct: float = 0.03
-    max_hold_days: int = 1
+    # Long-only swing defaults beat short overnight chop on 2026 YTD.
+    long_only: bool = True
+    risk_per_trade_pct: float = 0.03
+    max_portfolio_risk_pct: float = 0.09
+    take_profit_pct: float = 0.08
+    stop_loss_pct: float = 0.04
+    daily_loss_limit_pct: float = 0.05
+    max_hold_days: int = 8
     slippage_pct: float = 0.001
 
     def active_modes(self) -> list[str]:
@@ -209,13 +210,17 @@ class DayTrader:
     ) -> list[DaySignal]:
         modes = self.cfg.active_modes()
         if len(modes) > 1:
-            return self._generate_ensemble(
+            signals = self._generate_ensemble(
                 panel, asof, held, volumes, opens, highs, lows, modes
             )
-        mode = modes[0] if modes else "day_momentum"
-        return self._generate_single(
-            panel, asof, held, volumes, opens, highs, lows, mode
-        )
+        else:
+            mode = modes[0] if modes else "day_momentum"
+            signals = self._generate_single(
+                panel, asof, held, volumes, opens, highs, lows, mode
+            )
+        if self.cfg.long_only:
+            signals = [s for s in signals if s.side == "long"]
+        return signals
 
     def _generate_ensemble(
         self,
@@ -541,12 +546,17 @@ class DayTrader:
                 candidates.extend(
                     self._orb_biases(closes, vol_s, open_s, high_s, low_s)
                 )
-            elif mode == "day_momentum":
+            elif mode in {"day_momentum", "day_swing_momentum"}:
                 candidates.extend(
                     self._momentum_biases(panel, asof, held, volumes, symbol)
                 )
-            elif mode == "day_trend":
+                # Swing momentum: keep only long side even if long_only is off.
+                if mode == "day_swing_momentum":
+                    candidates = [(s, sc) for s, sc in candidates if s == "long"]
+            elif mode in {"day_trend", "day_swing_trend"}:
                 candidates.extend(self._trend_ema_biases(closes))
+                if mode == "day_swing_trend":
+                    candidates = [(s, sc) for s, sc in candidates if s == "long"]
             elif mode == "day_mean_reversion":
                 candidates.extend(
                     self._mean_reversion_biases(

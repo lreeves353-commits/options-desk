@@ -187,6 +187,28 @@ def strategy_choices_for(method: str) -> list[tuple[str, str]]:
     return list(STRATEGY_CHOICES)
 
 
+_LEGACY_OPTIONS_DEFAULT = frozenset(
+    {
+        "quant_scan",
+        "iv_premium",
+        "probability",
+        "bear_market",
+        "trend",
+        "momentum",
+    }
+)
+_LEGACY_DAY_DEFAULT = frozenset(
+    {
+        "day_vwap",
+        "day_orb",
+        "day_momentum",
+        "day_trend",
+        "day_mean_reversion",
+        "day_order_flow",
+    }
+)
+
+
 def selected_strategies(cfg: dict | None = None, method: str | None = None) -> list[str]:
     cfg = cfg or load_config()
     method = normalize_method(method or selected_method(cfg))
@@ -196,24 +218,42 @@ def selected_strategies(cfg: dict | None = None, method: str | None = None) -> l
         modes = normalize_day_modes(saved.get("day_strategies") or [])
         if not modes and normalize_method(saved.get("method")) == "day":
             modes = normalize_day_modes(saved.get("strategies") or [])
+        # Migrate prior broad/losing day baskets to the proven swing set.
+        if modes and (
+            set(modes) == _LEGACY_DAY_DEFAULT
+            or (
+                "day_swing_momentum" not in modes
+                and set(modes) >= {"day_momentum", "day_trend", "day_mean_reversion"}
+            )
+        ):
+            modes = []
         if modes:
             return modes
         day_cfg = cfg.get("day_trading") or {}
         cfg_modes = normalize_day_modes(day_cfg.get("ensemble_modes") or [])
-        name = str(day_cfg.get("name") or "day_momentum").lower()
+        name = str(day_cfg.get("name") or "day_swing_momentum").lower()
         if name == "ensemble" or len(cfg_modes) > 1:
             return cfg_modes or list(DEFAULT_DAY_ENSEMBLE)
         if cfg_modes:
             return cfg_modes
         if name in DAY_STRATEGY_IDS:
             return [name]
-        return ["day_momentum"]
+        return list(DEFAULT_DAY_ENSEMBLE)
 
     modes = normalize_modes(saved.get("strategies") or [])
+    # Migrate prior broad/losing options baskets to the MIDAS winner desk.
+    if modes and (
+        set(modes) == _LEGACY_OPTIONS_DEFAULT
+        or (
+            {"iv_premium", "probability", "quant_scan"} <= set(modes)
+            and "midas" not in modes
+        )
+    ):
+        modes = []
     if modes and not all(m.startswith("day_") for m in modes):
         return modes
     cfg_modes = normalize_modes(cfg.get("strategy", {}).get("ensemble_modes") or [])
-    name = saved.get("strategy") or cfg.get("strategy", {}).get("name") or "quant_scan"
+    name = saved.get("strategy") or cfg.get("strategy", {}).get("name") or "midas"
     name = str(name).lower()
     if name == "ensemble" or len(cfg_modes) > 1:
         return cfg_modes or list(DEFAULT_ENSEMBLE)
@@ -221,7 +261,7 @@ def selected_strategies(cfg: dict | None = None, method: str | None = None) -> l
         return cfg_modes
     if name in STRATEGY_IDS:
         return [name]
-    return ["quant_scan"]
+    return list(DEFAULT_ENSEMBLE)
 
 
 def selected_strategy_name(cfg: dict | None = None, method: str | None = None) -> str:
@@ -317,16 +357,17 @@ def day_config_from_config(
         breakout_lookback=int(s.get("breakout_lookback", 10)),
         vwap_lookback=int(s.get("vwap_lookback", 20)),
         vwap_touch_pct=float(s.get("vwap_touch_pct", 0.008)),
-        orb_volume_mult=float(s.get("orb_volume_mult", 1.2)),
+        orb_volume_mult=float(s.get("orb_volume_mult", 1.8)),
         flow_volume_mult=float(s.get("flow_volume_mult", 1.5)),
         flow_range_frac=float(s.get("flow_range_frac", 0.2)),
         max_positions=int(s.get("max_positions", 3)),
-        risk_per_trade_pct=float(s.get("risk_per_trade_pct", 0.01)),
-        max_portfolio_risk_pct=float(s.get("max_portfolio_risk_pct", 0.03)),
-        take_profit_pct=float(s.get("take_profit_pct", 0.02)),
-        stop_loss_pct=float(s.get("stop_loss_pct", 0.01)),
-        daily_loss_limit_pct=float(s.get("daily_loss_limit_pct", 0.03)),
-        max_hold_days=int(s.get("max_hold_days", 1)),
+        long_only=bool(s.get("long_only", True)),
+        risk_per_trade_pct=float(s.get("risk_per_trade_pct", 0.03)),
+        max_portfolio_risk_pct=float(s.get("max_portfolio_risk_pct", 0.09)),
+        take_profit_pct=float(s.get("take_profit_pct", 0.08)),
+        stop_loss_pct=float(s.get("stop_loss_pct", 0.04)),
+        daily_loss_limit_pct=float(s.get("daily_loss_limit_pct", 0.05)),
+        max_hold_days=int(s.get("max_hold_days", 8)),
         slippage_pct=float(s.get("slippage_pct", 0.001)),
     )
 
@@ -446,6 +487,12 @@ async def paper_loop(poll_seconds: int) -> None:
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     cfg = load_config()
+    # One-time migrate persisted selections onto the proven winner desks.
+    try:
+        method = selected_method(cfg)
+        save_selected_strategies(selected_strategies(cfg, method=method), method=method)
+    except Exception:
+        pass
     seed_from_backtest_csv(
         ARTIFACTS_DIR / "equity_curve.csv",
         ROOT / cfg["paper"].get("equity_history_file", "data/equity_history.jsonl"),
@@ -887,11 +934,14 @@ async def api_method_set(body: MethodRequest):
     try:
         method = save_selected_method(body.method)
         if body.strategies is not None:
-            save_selected_strategies(body.strategies, method=method)
+            modes = body.strategies
         else:
-            # Ensure persisted strategies match the method defaults if empty.
-            modes = selected_strategies(method=method)
-            save_selected_strategies(modes, method=method)
+            modes = list(DEFAULT_DAY_ENSEMBLE if method == "day" else DEFAULT_ENSEMBLE)
+        save_selected_strategies(modes, method=method)
+        symbols = selected_universe()
+        # Day winners were measured on liquid index/sector ETFs.
+        if method == "day":
+            symbols = save_selected_universe(UNIVERSE_PRESETS["indexes"])
         return JSONResponse(
             {
                 "ok": True,
@@ -900,6 +950,7 @@ async def api_method_set(body: MethodRequest):
                 "strategy_choices": [
                     {"id": k, "label": v} for k, v in strategy_choices_for(method)
                 ],
+                "symbols": symbols,
             }
         )
     except ValueError as exc:

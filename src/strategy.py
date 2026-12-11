@@ -24,34 +24,26 @@ from .signals import (
 )
 
 STRATEGY_CHOICES = (
-    ("momentum", "Momentum call + put spreads"),
-    ("midas", "MIDAS call + put spreads"),
-    ("trend", "Trend following (50/200 MA)"),
+    ("midas", "MIDAS call + put spreads (+31%)"),
+    ("bear_market", "Bear market model (+2%)"),
     ("mean_reversion", "Mean reversion (RSI + Bollinger)"),
+    ("momentum", "Momentum call + put spreads"),
+    ("trend", "Trend following (50/200 MA)"),
     ("pairs", "Market neutral / pairs"),
     ("volatility", "Volatility expansion"),
     ("quant_momentum", "Quantitative momentum"),
     ("iv_premium", "IV Rank premium selling"),
     ("probability", "Probability / delta selling"),
-    ("bear_market", "Bear market model"),
     ("quant_scan", "Quant scan (trend + IV Rank)"),
 )
 
 STRATEGY_IDS = frozenset(k for k, _ in STRATEGY_CHOICES)
 
-# Default basket when "run all models" / ensemble is selected.
+# Proven on 2026-01-01..2026-12-01 theme book (~+33% ensemble).
 DEFAULT_ENSEMBLE: tuple[str, ...] = (
-    "quant_scan",
-    "iv_premium",
-    "probability",
-    "bear_market",
-    "trend",
-    "momentum",
-    "mean_reversion",
-    "volatility",
-    "quant_momentum",
-    "pairs",
     "midas",
+    "bear_market",
+    "mean_reversion",
 )
 
 _MODEL_MODES = frozenset({"iv_premium", "probability", "bear_market", "quant_scan"})

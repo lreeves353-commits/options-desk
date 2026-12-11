@@ -1,7 +1,14 @@
-const money = (n) =>
-  Number(n).toLocaleString(undefined, { style: "currency", currency: "USD" });
+const money = (n) => {
+  const x = Number(n);
+  if (!Number.isFinite(x)) return "—";
+  return x.toLocaleString(undefined, { style: "currency", currency: "USD" });
+};
 
-const pct = (n) => `${n >= 0 ? "+" : ""}${Number(n).toFixed(2)}%`;
+const pct = (n) => {
+  const x = Number(n);
+  if (!Number.isFinite(x)) return "—";
+  return `${x >= 0 ? "+" : ""}${x.toFixed(2)}%`;
+};
 
 let chart;
 let universeSymbols = [];
@@ -144,6 +151,17 @@ function setStrategyChecks(ids) {
   });
 }
 
+let lastStrategyReturns = {};
+
+function formatStrategyLabel(choice) {
+  const base = String(choice.label || choice.id || "");
+  // Prefer live compare/sim return when available; keep baked-in (+N%) otherwise.
+  const live = lastStrategyReturns[choice.id];
+  if (live == null || !Number.isFinite(Number(live))) return base;
+  const cleaned = base.replace(/\s*\([+-]?[0-9]+(?:\.[0-9]+)?%\)\s*$/, "").trim();
+  return `${cleaned} (${pct(live)})`;
+}
+
 function renderStrategyPicks(choices, selected) {
   const box = document.getElementById("strategy-picks");
   if (!box || !Array.isArray(choices) || !choices.length) return;
@@ -151,9 +169,10 @@ function renderStrategyPicks(choices, selected) {
   box.innerHTML = choices
     .map((c) => {
       const on = selectedSet.has(c.id);
+      const label = formatStrategyLabel(c);
       return `<label class="pick${on ? " on" : ""}">
         <input type="checkbox" value="${c.id}" ${on ? "checked" : ""} />
-        <span>${c.label}</span>
+        <span>${label}</span>
       </label>`;
     })
     .join("");
@@ -595,9 +614,23 @@ function renderSimMetrics(payload) {
   if (isCompare) {
     setSimMode("compare");
     renderCompareTable(compareRows, payload.winner);
+    // Stamp each model chip with its compare return so MIDAS/etc. show %.
+    lastStrategyReturns = {};
+    compareRows.forEach((row) => {
+      const ret = Number(row?.metrics?.total_return_pct);
+      if (row?.id && Number.isFinite(ret)) lastStrategyReturns[row.id] = ret;
+    });
   } else {
     setSimMode("ensemble");
     renderCompareTable([]);
+    if (payload.strategy && Number.isFinite(Number(m.total_return_pct))) {
+      lastStrategyReturns[payload.strategy] = Number(m.total_return_pct);
+    }
+    (payload.strategies || []).forEach((id) => {
+      if (id && Number.isFinite(Number(m.total_return_pct))) {
+        lastStrategyReturns[id] = Number(m.total_return_pct);
+      }
+    });
   }
 
   if (!Object.keys(m).length && !compareRows.length) {
@@ -608,30 +641,68 @@ function renderSimMetrics(payload) {
   const modes = Array.isArray(payload.strategies) && payload.strategies.length
     ? payload.strategies
     : [payload.strategy || "momentum"];
-  if (!isCompare) setStrategyChecks(modes);
+  // Rebuild labels so return % appears on the model chips.
+  const choiceSource =
+    currentMethod === "day"
+      ? dayChoices.length
+        ? dayChoices
+        : [...document.querySelectorAll("#strategy-picks input")].map((el) => ({
+            id: el.value,
+            label: el.parentElement?.innerText || el.value,
+          }))
+      : optionsChoices.length
+        ? optionsChoices
+        : [...document.querySelectorAll("#strategy-picks input")].map((el) => ({
+            id: el.value,
+            label: el.parentElement?.innerText || el.value,
+          }));
+  if (choiceSource.length) {
+    renderStrategyPicks(choiceSource, isCompare ? modes : modes);
+  } else if (!isCompare) {
+    setStrategyChecks(modes);
+  } else {
+    setStrategyChecks(modes);
+  }
 
   let stratLabel;
   if (isCompare) {
-    const winnerLabel =
-      compareRows.find((r) => r.id === payload.winner)?.label || payload.winner || "—";
-    stratLabel = `compare ${compareRows.length} strategies · winner ${winnerLabel}`;
+    const winnerRow = compareRows.find((r) => r.id === payload.winner) || compareRows[0];
+    const winnerRet = winnerRow?.metrics?.total_return_pct;
+    const winnerLabel = winnerRow?.label || payload.winner || "—";
+    stratLabel = `compare ${compareRows.length} strategies · winner ${winnerLabel}${
+      Number.isFinite(Number(winnerRet)) ? ` ${pct(winnerRet)}` : ""
+    }`;
   } else {
-    stratLabel = modes.length > 1 ? `ensemble (${modes.length} models)` : modes[0];
+    const retBit = Number.isFinite(Number(m.total_return_pct))
+      ? ` ${pct(m.total_return_pct)}`
+      : "";
+    stratLabel =
+      modes.length > 1
+        ? `ensemble (${modes.length} models)${retBit}`
+        : `${modes[0]}${retBit}`;
   }
   status.textContent = `${stratLabel} · ${payload.start || "—"} → ${payload.end || "—"} · ran ${
     payload.ran_at ? new Date(payload.ran_at).toLocaleString() : "earlier"
   }`;
+  const dd = Number(m.max_drawdown_pct);
+  const wr = Number(m.win_rate_pct);
   const cards = [
     ["Ending equity", money(m.ending_capital)],
     ["Total return", pct(m.total_return_pct)],
     ["CAGR", pct(m.cagr_pct)],
-    ["Max drawdown", `${Number(m.max_drawdown_pct || 0).toFixed(2)}%`],
-    ["Sharpe", Number(m.sharpe || 0).toFixed(2)],
+    ["Max drawdown", Number.isFinite(dd) ? `${dd.toFixed(2)}%` : "—"],
+    ["Sharpe", Number.isFinite(Number(m.sharpe)) ? Number(m.sharpe).toFixed(2) : "—"],
     ["Trades", String(Math.round(m.trades || 0))],
-    ["Win rate", `${Number(m.win_rate_pct || 0).toFixed(1)}%`],
+    ["Win rate", Number.isFinite(wr) ? `${wr.toFixed(1)}%` : "—"],
   ];
   if (isCompare) {
-    cards.unshift(["Winner", compareRows[0]?.label || payload.winner || "—"]);
+    const w = compareRows[0];
+    const wRet = w?.metrics?.total_return_pct;
+    const wName = w?.label || payload.winner || "—";
+    cards.unshift([
+      "Winner",
+      Number.isFinite(Number(wRet)) ? `${wName} (${pct(wRet)})` : wName,
+    ]);
   }
   box.innerHTML = cards
     .map(
@@ -794,11 +865,15 @@ async function switchTradeMethod(method) {
     if (Array.isArray(data.strategy_choices)) {
       renderStrategyPicks(data.strategy_choices, data.strategies || []);
     }
+    if (Array.isArray(data.symbols) && data.symbols.length) {
+      renderUniverseChips(data.symbols);
+      universeDirty = false;
+    }
     if (status) {
       status.textContent =
         next === "day"
-          ? "Day trading selected — only day models are shown"
-          : "Options selected — only options models are shown";
+          ? "Day trading: swing long-only winners + indexes book"
+          : "Options: MIDAS winner desk selected";
     }
     await refresh();
   } catch (err) {
