@@ -7,6 +7,10 @@ let chart;
 let universeSymbols = [];
 let universePresets = [];
 let universeDirty = false;
+let currentMethod = "options";
+let optionsChoices = [];
+let dayChoices = [];
+let methodSwitching = false;
 
 function normalizeTicker(raw) {
   return String(raw || "")
@@ -67,15 +71,63 @@ function ensureChart(labels, values) {
 }
 
 function spreadTypeLabel(row) {
+  const struct = String(row.structure || "").toLowerCase();
+  if (struct === "equity" || row.side || row.shares != null) {
+    const side = String(row.side || row.spread_type || "long").toLowerCase();
+    const src = row.source ? ` · ${row.source}` : "";
+    return `${side === "short" ? "Short" : "Long"}${src}`;
+  }
   const raw =
     row.spread_type ||
     row.long_call?.right ||
     (row.long_call?.right === "P" ? "put" : "call");
   const t = String(raw).toLowerCase();
   const side = t === "p" || t === "put" ? "Put" : "Call";
-  const struct = String(row.structure || "debit").toLowerCase() === "credit" ? "Cr" : "Db";
+  const kind = String(row.structure || "debit").toLowerCase() === "credit" ? "Cr" : "Db";
   const src = row.source ? ` · ${row.source}` : "";
-  return `${side} ${struct}${src}`;
+  return `${side} ${kind}${src}`;
+}
+
+function selectedMethod() {
+  const picked = document.querySelector('input[name="trade-method"]:checked');
+  return picked?.value === "day" ? "day" : "options";
+}
+
+function setTradeMethod(method, { silent = false } = {}) {
+  const value = method === "day" ? "day" : "options";
+  currentMethod = value;
+  document.querySelectorAll('input[name="trade-method"]').forEach((el) => {
+    el.checked = el.value === value;
+    el.closest("label")?.classList.toggle("on", el.checked);
+  });
+  const sub = document.getElementById("sim-subtitle");
+  if (sub) {
+    sub.textContent =
+      value === "day"
+        ? "Replay past prices with auto day-trading equity models"
+        : "Replay past prices with synthetic options";
+  }
+  const metricsPanel = document.getElementById("metrics-panel");
+  if (metricsPanel) metricsPanel.hidden = value === "day";
+  updateOpenHead(value);
+  if (!silent) {
+    const choices = value === "day" ? dayChoices : optionsChoices;
+    if (choices.length) renderStrategyPicks(choices, choices.map((c) => c.id).slice(0, 5));
+  }
+}
+
+function updateOpenHead(method) {
+  const head = document.getElementById("open-head");
+  if (!head) return;
+  if (method === "day") {
+    head.innerHTML = `<tr>
+      <th>ID</th><th>Ticker</th><th>Side</th><th>Entry</th><th>Shares</th><th>Mark</th><th>Value</th>
+    </tr>`;
+  } else {
+    head.innerHTML = `<tr>
+      <th>ID</th><th>Ticker</th><th>Type</th><th>Spread</th><th>Qty</th><th>Debit</th><th>Mark</th>
+    </tr>`;
+  }
 }
 
 function selectedStrategyIds() {
@@ -247,12 +299,29 @@ function addUniverseTicker(raw) {
 
 function renderOpen(rows) {
   const body = document.getElementById("open-body");
+  const day = currentMethod === "day";
   if (!rows.length) {
-    body.innerHTML = `<tr><td colspan="7" class="empty">No open spreads</td></tr>`;
+    body.innerHTML = `<tr><td colspan="7" class="empty">${
+      day ? "No open day trades" : "No open spreads"
+    }</td></tr>`;
     return;
   }
   body.innerHTML = rows
     .map((p) => {
+      if (day || p.structure === "equity" || p.shares != null) {
+        const shares = p.shares ?? p.contracts ?? 0;
+        const mark = p.mark != null ? Number(p.mark) : null;
+        const value = mark != null ? money(mark * shares) : "—";
+        return `<tr>
+          <td>${p.id}</td>
+          <td>${p.underlying}</td>
+          <td>${spreadTypeLabel(p)}</td>
+          <td>${money(p.entry_price ?? p.debit_paid)}</td>
+          <td>${shares}</td>
+          <td>${mark != null ? money(mark) : "—"}</td>
+          <td>${value}</td>
+        </tr>`;
+      }
       const spread = `${p.long_call?.strike}/${p.short_call?.strike}`;
       const mark = p.mark != null ? money(p.mark) : "—";
       return `<tr>
@@ -352,11 +421,13 @@ function renderClosed(rows) {
 function renderFacts(data) {
   const bot = data.bot;
   const bt = data.backtest_metrics || {};
+  const method = bot.method === "day" ? "Day trading" : "Options";
   const stratLabel =
     Array.isArray(bot.strategies) && bot.strategies.length > 1
       ? `ensemble (${bot.strategies.length})`
       : bot.name || "momentum";
   const items = [
+    ["Method", method],
     ["Strategy", stratLabel],
     ["Models", Array.isArray(bot.strategies) ? bot.strategies.join(", ") : "—"],
     ["Universe", (bot.universe || []).join(", ")],
@@ -418,20 +489,39 @@ async function refresh() {
     ? `As of ${a.asof || "—"} · updated ${new Date(a.updated_at).toLocaleString()}`
     : "Seeded from backtest until the first live paper cycle";
 
+  if (Array.isArray(bot.options_choices) && bot.options_choices.length) {
+    optionsChoices = bot.options_choices;
+  }
+  if (Array.isArray(bot.day_choices) && bot.day_choices.length) {
+    dayChoices = bot.day_choices;
+  }
+  const method = bot.method === "day" ? "day" : "options";
+  if (!methodSwitching && method !== currentMethod) {
+    setTradeMethod(method, { silent: true });
+  } else {
+    updateOpenHead(currentMethod);
+    const metricsPanel = document.getElementById("metrics-panel");
+    if (metricsPanel) metricsPanel.hidden = currentMethod === "day";
+  }
+
   renderOpen(data.open_positions || []);
   renderClosed(data.closed_positions || []);
   renderFacts(data);
   syncUniverseFromBot(bot);
 
+  const choices =
+    Array.isArray(bot.strategy_choices) && bot.strategy_choices.length
+      ? bot.strategy_choices
+      : currentMethod === "day"
+        ? dayChoices
+        : optionsChoices;
   const picks = document.getElementById("strategy-picks");
-  if (picks && Array.isArray(bot.strategy_choices) && bot.strategy_choices.length) {
+  if (picks && choices.length) {
     const needBuild =
-      picks.children.length !== bot.strategy_choices.length ||
-      [...picks.querySelectorAll("input")].some(
-        (el, i) => el.value !== bot.strategy_choices[i]?.id
-      );
+      picks.children.length !== choices.length ||
+      [...picks.querySelectorAll("input")].some((el, i) => el.value !== choices[i]?.id);
     if (needBuild) {
-      renderStrategyPicks(bot.strategy_choices, bot.strategies || [bot.name]);
+      renderStrategyPicks(choices, bot.strategies || [bot.name]);
     } else if (Array.isArray(bot.strategies) && bot.strategies.length) {
       setStrategyChecks(bot.strategies);
     }
@@ -605,6 +695,7 @@ async function runSimulation(event) {
       return;
     }
   }
+  const method = selectedMethod();
   const label = compare
     ? `all ${strategies.length} strategies separately`
     : strategies.length > 1
@@ -613,13 +704,21 @@ async function runSimulation(event) {
   btn.disabled = true;
   btn.textContent = "Simulating…";
   status.textContent = compare
-    ? `Comparing ${strategies.length} strategies on ${symbols.length} tickers…`
-    : `Running ${label} on ${symbols.length} tickers…`;
+    ? `Comparing ${strategies.length} ${method} strategies on ${symbols.length} tickers…`
+    : `Running ${method} ${label} on ${symbols.length} tickers…`;
   try {
     const res = await fetch("/api/backtest", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ start, end, strategies, symbols, compare, seed_chart: true }),
+      body: JSON.stringify({
+        start,
+        end,
+        strategies,
+        symbols,
+        compare,
+        method,
+        seed_chart: true,
+      }),
     });
     const data = await res.json();
     if (!res.ok || !data.ok) {
@@ -661,6 +760,60 @@ document.querySelectorAll('input[name="sim-mode"]').forEach((el) => {
         box.closest("label")?.classList.add("on");
       });
     }
+  });
+});
+
+async function switchTradeMethod(method) {
+  const next = method === "day" ? "day" : "options";
+  if (next === currentMethod && !methodSwitching) {
+    setTradeMethod(next, { silent: true });
+    return;
+  }
+  methodSwitching = true;
+  setTradeMethod(next, { silent: true });
+  const choices = next === "day" ? dayChoices : optionsChoices;
+  const selected = choices.map((c) => c.id);
+  if (choices.length) renderStrategyPicks(choices, selected.slice(0, Math.min(5, selected.length)));
+  const status = document.getElementById("sim-status");
+  try {
+    const res = await fetch("/api/method", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        method: next,
+        strategies: selectedStrategyIds().length
+          ? selectedStrategyIds()
+          : selected.slice(0, Math.min(5, selected.length)),
+      }),
+    });
+    const data = await res.json();
+    if (!res.ok || !data.ok) {
+      if (status) status.textContent = data.error || "Could not switch trading method";
+      return;
+    }
+    if (Array.isArray(data.strategy_choices)) {
+      renderStrategyPicks(data.strategy_choices, data.strategies || []);
+    }
+    if (status) {
+      status.textContent =
+        next === "day"
+          ? "Day trading selected — only day models are shown"
+          : "Options selected — only options models are shown";
+    }
+    await refresh();
+  } catch (err) {
+    if (status) status.textContent = String(err);
+  } finally {
+    methodSwitching = false;
+  }
+}
+
+document.querySelectorAll('input[name="trade-method"]').forEach((el) => {
+  el.addEventListener("change", () => {
+    document.querySelectorAll('input[name="trade-method"]').forEach((radio) => {
+      radio.closest("label")?.classList.toggle("on", radio.checked);
+    });
+    if (el.checked) switchTradeMethod(el.value);
   });
 });
 document.getElementById("universe-form")?.addEventListener("submit", (event) => {

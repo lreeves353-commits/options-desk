@@ -1,6 +1,7 @@
-# Paper options bot — defined-risk call + put debit spreads
+# Paper trading desk — options spreads or auto day trading
 starting_capital: 10000
 risk_free_rate: 0.045
+trading_method: options   # options | day
 
 # Theme book (Dec 2025): banks, AI-power/nuclear, defense, copper, AI infra semis.
 # Replaces crowded mega-cap tech that was producing weak model signals.
@@ -62,6 +63,42 @@ strategy:
   iv_annual: 0.28                    # fallback IV if dynamic RV unavailable
   use_dynamic_iv: true               # price with realized-vol IV proxy
   bid_ask_spread_pct: 0.04           # synthetic slippage vs mid
+
+# Auto day trading: short-hold equity long/short on daily bars (max_hold_days=1).
+day_trading:
+  name: ensemble
+  ensemble_modes:
+    - day_momentum
+    - day_mean_reversion
+    - day_trend
+    - day_breakout
+    - day_volatility
+  lookback_days: 5
+  momentum_threshold: 0.015
+  midas_lookback: 20
+  midas_touch_pct: 0.015
+  ma_fast: 10
+  ma_slow: 30
+  rsi_period: 5
+  rsi_oversold: 30
+  rsi_overbought: 70
+  bb_period: 10
+  bb_std: 2.0
+  pairs_lookback: 5
+  pairs_min_spread: 0.02
+  vol_short: 5
+  vol_long: 20
+  vol_ratio_threshold: 1.3
+  quant_lookback: 10
+  quant_top_frac: 0.3
+  breakout_lookback: 10
+  max_positions: 4
+  risk_per_trade_pct: 0.05
+  max_portfolio_risk_pct: 0.25
+  take_profit_pct: 0.02
+  stop_loss_pct: 0.015
+  max_hold_days: 1
+  slippage_pct: 0.001
 
 backtest:
   start: "2023-01-01"

@@ -9,6 +9,7 @@ from pathlib import Path
 import pandas as pd
 import yfinance as yf
 
+from .day_trading import DayConfig, DayPosition, DayTrader
 from .history import append_equity
 from .options_pricing import make_quote, strike_for_delta
 from .strategy import MomentumBullCallSpread, StrategyConfig
@@ -222,6 +223,179 @@ def run_paper_once(
         "cash": cash,
         "equity": equity,
         "seq": strat._seq,
+        "open_positions": open_dump,
+        "closed_positions": prior_closed,
+        "actions": actions,
+        "status": "running",
+        "last_error": None,
+    }
+    _save_state(path, snapshot)
+    if equity_history_file:
+        append_equity(
+            equity_history_file,
+            equity=equity,
+            cash=cash,
+            open_positions=len(open_dump),
+            source="paper",
+        )
+    return snapshot
+
+
+def run_day_paper_once(
+    symbols: list[str],
+    starting_capital: float,
+    day_cfg: DayConfig,
+    state_file: str,
+    equity_history_file: str | None = None,
+) -> dict:
+    path = Path(state_file)
+    state = _load_state(path)
+
+    trader = DayTrader(day_cfg)
+    cash = float(state.get("cash", starting_capital))
+    trader._seq = int(state.get("seq", 0))
+
+    for raw in state.get("open_positions", []):
+        if "shares" not in raw and "long_call" in raw:
+            # Leftover options state — skip; day book starts clean.
+            continue
+        trader.positions.append(
+            DayPosition(
+                id=raw["id"],
+                underlying=raw["underlying"],
+                side=raw.get("side", "long"),
+                shares=int(raw["shares"]),
+                entry_price=float(raw["entry_price"]),
+                opened_on=date.fromisoformat(raw["opened_on"]),
+                source=raw.get("source", ""),
+                status="open",
+            )
+        )
+
+    lookback = day_cfg.min_history_bars() + 5
+    panel, volumes = latest_market(symbols, lookback)
+    if panel.empty:
+        raise RuntimeError("Could not fetch market data for day paper trading")
+
+    ts = panel.index[-1]
+    asof = ts.date()
+    actions: list[str] = []
+    allowed = set(panel.columns)
+
+    for pos in list(trader.open_positions):
+        if pos.underlying in allowed:
+            continue
+        pos.status = "closed"
+        pos.closed_on = asof
+        pos.exit_price = pos.entry_price
+        pos.pnl = 0.0
+        pos.exit_reason = "universe_change"
+        actions.append(f"DROP {pos.id} {pos.underlying} reason=universe_change")
+
+    for pos in list(trader.open_positions):
+        spot = float(panel[pos.underlying].dropna().iloc[-1])
+        if trader.maybe_exit(pos, spot, asof):
+            proceeds = float(pos.exit_price or 0.0) * pos.shares
+            if pos.side == "long":
+                cash += proceeds
+            else:
+                cash -= proceeds
+            actions.append(
+                f"CLOSE {pos.id} {pos.underlying} {pos.side} "
+                f"pnl={pos.pnl:.2f} reason={pos.exit_reason}"
+            )
+
+    held = {p.underlying for p in trader.open_positions}
+    mtm = sum(
+        trader.position_mtm(p, float(panel[p.underlying].dropna().iloc[-1]))
+        for p in trader.open_positions
+    )
+    equity = cash + mtm
+
+    hist_panel = panel.dropna(how="any")
+    hist_vol = volumes.reindex(hist_panel.index).fillna(0.0)
+    min_bars = day_cfg.min_history_bars()
+    if len(hist_panel) > min_bars:
+        for signal in trader.generate_signals(
+            hist_panel, hist_panel.index[-1], held, volumes=hist_vol
+        ):
+            if len(trader.open_positions) >= day_cfg.max_positions:
+                break
+            pos = trader.open_from_signal(signal, asof, equity)
+            if pos is None:
+                continue
+            notional = pos.entry_price * pos.shares
+            if pos.side == "long":
+                if notional > cash:
+                    pos.status = "cancelled"
+                    continue
+                cash -= notional
+            else:
+                cash += notional
+            held.add(pos.underlying)
+            src = f" [{pos.source}]" if pos.source else ""
+            actions.append(
+                f"OPEN {pos.id}{src} {pos.underlying} {pos.side.upper()} "
+                f"x{pos.shares} @{pos.entry_price:.2f}"
+            )
+            mtm = sum(
+                trader.position_mtm(p, float(panel[p.underlying].dropna().iloc[-1]))
+                for p in trader.open_positions
+            )
+            equity = cash + mtm
+
+    open_dump = []
+    mtm = 0.0
+    for pos in trader.open_positions:
+        spot = float(panel[pos.underlying].dropna().iloc[-1])
+        mark = trader.mark_price(pos, spot)
+        mtm += trader.position_mtm(pos, spot)
+        open_dump.append(
+            {
+                "id": pos.id,
+                "underlying": pos.underlying,
+                "side": pos.side,
+                "spread_type": pos.side,
+                "structure": "equity",
+                "source": pos.source,
+                "shares": pos.shares,
+                "contracts": pos.shares,
+                "entry_price": pos.entry_price,
+                "debit_paid": pos.entry_price,
+                "opened_on": pos.opened_on.isoformat(),
+                "mark": mark,
+            }
+        )
+
+    closed = [
+        {
+            "id": p.id,
+            "underlying": p.underlying,
+            "side": p.side,
+            "spread_type": p.side,
+            "structure": "equity",
+            "source": p.source,
+            "pnl": p.pnl,
+            "exit_reason": p.exit_reason,
+            "closed_on": p.closed_on.isoformat() if p.closed_on else None,
+        }
+        for p in trader.positions
+        if p.status == "closed"
+    ]
+    prior_closed = state.get("closed_positions", [])
+    known = {c["id"] for c in prior_closed}
+    for c in closed:
+        if c["id"] not in known:
+            prior_closed.append(c)
+
+    equity = cash + mtm
+    snapshot = {
+        "updated_at": datetime.now(timezone.utc).isoformat(),
+        "asof": asof.isoformat(),
+        "method": "day",
+        "cash": cash,
+        "equity": equity,
+        "seq": trader._seq,
         "open_positions": open_dump,
         "closed_positions": prior_closed,
         "actions": actions,

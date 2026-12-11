@@ -16,10 +16,22 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel, Field
 
-from src.backtest import run_backtest, run_compare_backtests
+from src.backtest import (
+    run_backtest,
+    run_compare_backtests,
+    run_compare_day_backtests,
+    run_day_backtest,
+)
+from src.day_trading import (
+    DAY_STRATEGY_CHOICES,
+    DAY_STRATEGY_IDS,
+    DEFAULT_DAY_ENSEMBLE,
+    DayConfig,
+    normalize_day_modes,
+)
 from src.history import load_equity_history, load_json, seed_from_backtest_csv
 from src.options_metrics import universe_dashboard
-from src.paper import latest_market, run_paper_once
+from src.paper import latest_market, run_day_paper_once, run_paper_once
 from src.strategy import (
     DEFAULT_ENSEMBLE,
     STRATEGY_CHOICES,
@@ -34,7 +46,9 @@ WEB_DIR = Path(__file__).resolve().parent
 DATA_DIR = ROOT / "data"
 BACKTEST_CACHE = DATA_DIR / "last_backtest.json"
 STRATEGY_FILE = DATA_DIR / "selected_strategy.json"
+METHOD_FILE = DATA_DIR / "selected_method.json"
 UNIVERSE_FILE = DATA_DIR / "selected_universe.json"
+DAY_STATE_FILE = DATA_DIR / "day_paper_state.json"
 # Writable artifacts dir (Docker mounts ./output as :ro, so prefer data/)
 ARTIFACTS_DIR = DATA_DIR / "artifacts"
 
@@ -72,6 +86,10 @@ class BacktestRequest(BaseModel):
         default=None,
         description="optional ticker list override for this simulation",
     )
+    method: str | None = Field(
+        default=None,
+        description="trading method: options | day",
+    )
     compare: bool = Field(
         default=False,
         description="If true, simulate each selected strategy independently and rank them",
@@ -87,6 +105,14 @@ class UniverseRequest(BaseModel):
     preset: str | None = Field(
         default=None,
         description="optional named basket: theme | mega_tech | indexes | defense_power",
+    )
+
+
+class MethodRequest(BaseModel):
+    method: str = Field(description="options | day")
+    strategies: list[str] | None = Field(
+        default=None,
+        description="optional strategy ids for the chosen method",
     )
 
 
@@ -130,11 +156,61 @@ def save_selected_universe(symbols: list[str]) -> list[str]:
     return symbols
 
 
-def selected_strategies(cfg: dict | None = None) -> list[str]:
+def normalize_method(raw: str | None) -> str:
+    name = str(raw or "options").strip().lower()
+    if name in {"day", "day_trading", "daytrading", "equity", "auto_day"}:
+        return "day"
+    return "options"
+
+
+def selected_method(cfg: dict | None = None) -> str:
     cfg = cfg or load_config()
+    saved = load_json(METHOD_FILE, default={}) or {}
+    if saved.get("method"):
+        return normalize_method(saved.get("method"))
+    strat_saved = load_json(STRATEGY_FILE, default={}) or {}
+    if strat_saved.get("method"):
+        return normalize_method(strat_saved.get("method"))
+    return normalize_method(cfg.get("trading_method") or "options")
+
+
+def save_selected_method(method: str) -> str:
+    method = normalize_method(method)
+    METHOD_FILE.parent.mkdir(parents=True, exist_ok=True)
+    METHOD_FILE.write_text(json.dumps({"method": method}, indent=2))
+    return method
+
+
+def strategy_choices_for(method: str) -> list[tuple[str, str]]:
+    if normalize_method(method) == "day":
+        return list(DAY_STRATEGY_CHOICES)
+    return list(STRATEGY_CHOICES)
+
+
+def selected_strategies(cfg: dict | None = None, method: str | None = None) -> list[str]:
+    cfg = cfg or load_config()
+    method = normalize_method(method or selected_method(cfg))
     saved = load_json(STRATEGY_FILE, default={}) or {}
+
+    if method == "day":
+        modes = normalize_day_modes(saved.get("day_strategies") or [])
+        if not modes and normalize_method(saved.get("method")) == "day":
+            modes = normalize_day_modes(saved.get("strategies") or [])
+        if modes:
+            return modes
+        day_cfg = cfg.get("day_trading") or {}
+        cfg_modes = normalize_day_modes(day_cfg.get("ensemble_modes") or [])
+        name = str(day_cfg.get("name") or "day_momentum").lower()
+        if name == "ensemble" or len(cfg_modes) > 1:
+            return cfg_modes or list(DEFAULT_DAY_ENSEMBLE)
+        if cfg_modes:
+            return cfg_modes
+        if name in DAY_STRATEGY_IDS:
+            return [name]
+        return ["day_momentum"]
+
     modes = normalize_modes(saved.get("strategies") or [])
-    if modes:
+    if modes and not all(m.startswith("day_") for m in modes):
         return modes
     cfg_modes = normalize_modes(cfg.get("strategy", {}).get("ensemble_modes") or [])
     name = saved.get("strategy") or cfg.get("strategy", {}).get("name") or "quant_scan"
@@ -148,33 +224,104 @@ def selected_strategies(cfg: dict | None = None) -> list[str]:
     return ["quant_scan"]
 
 
-def selected_strategy_name(cfg: dict | None = None) -> str:
-    modes = selected_strategies(cfg)
+def selected_strategy_name(cfg: dict | None = None, method: str | None = None) -> str:
+    modes = selected_strategies(cfg, method=method)
     if len(modes) > 1:
         return "ensemble"
-    return modes[0] if modes else "quant_scan"
+    return modes[0] if modes else ("day_momentum" if normalize_method(method or selected_method(cfg)) == "day" else "quant_scan")
 
 
-def save_selected_strategies(modes: list[str]) -> None:
-    modes = normalize_modes(modes)
-    if not modes:
-        raise ValueError("Select at least one strategy")
+def save_selected_strategies(modes: list[str], method: str | None = None) -> None:
+    method = normalize_method(method or selected_method())
+    if method == "day":
+        modes = normalize_day_modes(modes)
+        if not modes:
+            raise ValueError("Select at least one day-trading strategy")
+    else:
+        modes = normalize_modes(modes)
+        if not modes:
+            raise ValueError("Select at least one options strategy")
     STRATEGY_FILE.parent.mkdir(parents=True, exist_ok=True)
+    prior = load_json(STRATEGY_FILE, default={}) or {}
     payload = {
+        **prior,
+        "method": method,
         "strategy": "ensemble" if len(modes) > 1 else modes[0],
-        "strategies": modes,
+        "strategies": modes if method == "options" else list(prior.get("strategies") or []),
+        "day_strategies": modes if method == "day" else list(prior.get("day_strategies") or []),
     }
     STRATEGY_FILE.write_text(json.dumps(payload, indent=2))
+    save_selected_method(method)
 
 
-def save_selected_strategy(name: str) -> None:
+def save_selected_strategy(name: str, method: str | None = None) -> None:
+    method = normalize_method(method or selected_method())
     name = str(name).lower()
     if name == "ensemble":
-        save_selected_strategies(list(DEFAULT_ENSEMBLE))
+        save_selected_strategies(
+            list(DEFAULT_DAY_ENSEMBLE if method == "day" else DEFAULT_ENSEMBLE),
+            method=method,
+        )
         return
-    if name not in STRATEGY_IDS:
+    ids = DAY_STRATEGY_IDS if method == "day" else STRATEGY_IDS
+    if name not in ids:
         raise ValueError(f"Unknown strategy: {name}")
-    save_selected_strategies([name])
+    save_selected_strategies([name], method=method)
+
+
+def paper_state_path(cfg: dict, method: str | None = None) -> Path:
+    method = normalize_method(method or selected_method(cfg))
+    if method == "day":
+        return DAY_STATE_FILE
+    return ROOT / cfg["paper"]["state_file"]
+
+
+def day_config_from_config(
+    cfg: dict,
+    override: str | None = None,
+    overrides: list[str] | None = None,
+) -> DayConfig:
+    s = cfg.get("day_trading") or {}
+    opt = cfg.get("strategy") or {}
+    modes = normalize_day_modes(overrides or [])
+    if not modes and override:
+        if str(override).lower() == "ensemble":
+            modes = normalize_day_modes(s.get("ensemble_modes") or list(DEFAULT_DAY_ENSEMBLE))
+        else:
+            modes = normalize_day_modes([override])
+    if not modes:
+        modes = selected_strategies(cfg, method="day")
+    name = "ensemble" if len(modes) > 1 else modes[0]
+    return DayConfig(
+        name=name,
+        ensemble_modes=modes if len(modes) > 1 else [],
+        lookback_days=int(s.get("lookback_days", 5)),
+        momentum_threshold=float(s.get("momentum_threshold", 0.015)),
+        midas_lookback=int(s.get("midas_lookback", 20)),
+        midas_touch_pct=float(s.get("midas_touch_pct", opt.get("midas_touch_pct", 0.015))),
+        ma_fast=int(s.get("ma_fast", 10)),
+        ma_slow=int(s.get("ma_slow", 30)),
+        rsi_period=int(s.get("rsi_period", 5)),
+        rsi_oversold=float(s.get("rsi_oversold", 30)),
+        rsi_overbought=float(s.get("rsi_overbought", 70)),
+        bb_period=int(s.get("bb_period", 10)),
+        bb_std=float(s.get("bb_std", 2.0)),
+        pairs_lookback=int(s.get("pairs_lookback", 5)),
+        pairs_min_spread=float(s.get("pairs_min_spread", 0.02)),
+        vol_short=int(s.get("vol_short", 5)),
+        vol_long=int(s.get("vol_long", 20)),
+        vol_ratio_threshold=float(s.get("vol_ratio_threshold", 1.3)),
+        quant_lookback=int(s.get("quant_lookback", 10)),
+        quant_top_frac=float(s.get("quant_top_frac", 0.3)),
+        breakout_lookback=int(s.get("breakout_lookback", 10)),
+        max_positions=int(s.get("max_positions", opt.get("max_positions", 4))),
+        risk_per_trade_pct=float(s.get("risk_per_trade_pct", 0.05)),
+        max_portfolio_risk_pct=float(s.get("max_portfolio_risk_pct", 0.25)),
+        take_profit_pct=float(s.get("take_profit_pct", 0.02)),
+        stop_loss_pct=float(s.get("stop_loss_pct", 0.015)),
+        max_hold_days=int(s.get("max_hold_days", 1)),
+        slippage_pct=float(s.get("slippage_pct", 0.001)),
+    )
 
 
 def strategy_from_config(
@@ -235,14 +382,29 @@ def strategy_from_config(
 def run_cycle() -> dict:
     cfg = load_config()
     paper = cfg["paper"]
+    method = selected_method(cfg)
+    state_path = paper_state_path(cfg, method)
     try:
-        snap = run_paper_once(
-            symbols=selected_universe(cfg),
-            starting_capital=float(cfg["starting_capital"]),
-            strategy_cfg=strategy_from_config(cfg),
-            state_file=str(ROOT / paper["state_file"]),
-            equity_history_file=str(ROOT / paper.get("equity_history_file", "data/equity_history.jsonl")),
-        )
+        if method == "day":
+            snap = run_day_paper_once(
+                symbols=selected_universe(cfg),
+                starting_capital=float(cfg["starting_capital"]),
+                day_cfg=day_config_from_config(cfg),
+                state_file=str(state_path),
+                equity_history_file=str(
+                    ROOT / paper.get("equity_history_file", "data/equity_history.jsonl")
+                ),
+            )
+        else:
+            snap = run_paper_once(
+                symbols=selected_universe(cfg),
+                starting_capital=float(cfg["starting_capital"]),
+                strategy_cfg=strategy_from_config(cfg),
+                state_file=str(state_path),
+                equity_history_file=str(
+                    ROOT / paper.get("equity_history_file", "data/equity_history.jsonl")
+                ),
+            )
         runtime["last_cycle_at"] = datetime.now(timezone.utc).isoformat()
         runtime["last_error"] = None
         runtime["cycles"] += 1
@@ -250,7 +412,6 @@ def run_cycle() -> dict:
     except Exception as exc:  # noqa: BLE001 — surface to monitor
         runtime["last_error"] = str(exc)
         runtime["last_cycle_at"] = datetime.now(timezone.utc).isoformat()
-        state_path = ROOT / paper["state_file"]
         state = load_json(state_path, default={}) or {}
         state["last_error"] = str(exc)
         state["status"] = "error"
@@ -339,11 +500,13 @@ async def api_health():
 async def api_status():
     cfg = load_config()
     paper = cfg["paper"]
-    state = load_json(ROOT / paper["state_file"], default={}) or {}
+    method = selected_method(cfg)
+    state = load_json(paper_state_path(cfg, method), default={}) or {}
     metrics = load_json(ARTIFACTS_DIR / "metrics.json", default=None) or load_json(
         ROOT / "output" / "metrics.json", default={}
     ) or {}
     history = load_equity_history(ROOT / paper.get("equity_history_file", "data/equity_history.jsonl"))
+    choices = strategy_choices_for(method)
 
     starting = float(cfg["starting_capital"])
     equity = float(state.get("equity", starting))
@@ -359,9 +522,12 @@ async def api_status():
     return JSONResponse(
         {
             "bot": {
-                "name": selected_strategy_name(cfg),
-                "strategies": selected_strategies(cfg),
-                "strategy_choices": [{"id": k, "label": v} for k, v in STRATEGY_CHOICES],
+                "method": method,
+                "name": selected_strategy_name(cfg, method=method),
+                "strategies": selected_strategies(cfg, method=method),
+                "strategy_choices": [{"id": k, "label": v} for k, v in choices],
+                "options_choices": [{"id": k, "label": v} for k, v in STRATEGY_CHOICES],
+                "day_choices": [{"id": k, "label": v} for k, v in DAY_STRATEGY_CHOICES],
                 "universe": selected_universe(cfg),
                 "universe_presets": [
                     {"id": key, "label": key.replace("_", " ").title(), "symbols": syms}
@@ -490,19 +656,29 @@ def _run_compare_job(
     seed_chart: bool,
     strategies: list[str] | None = None,
     symbols: list[str] | None = None,
+    method: str | None = None,
 ) -> dict[str, Any]:
     cfg = load_config()
+    method = normalize_method(method or selected_method(cfg))
     bt_cfg = cfg.get("backtest", {})
     start_s = start or bt_cfg.get("start", "2023-01-01")
     end_s = end or bt_cfg.get("end", "2025-12-01")
-    modes = normalize_modes(strategies or [])
-    if not modes:
-        modes = [k for k, _ in STRATEGY_CHOICES]
+    if method == "day":
+        modes = normalize_day_modes(strategies or [])
+        if not modes:
+            modes = [k for k, _ in DAY_STRATEGY_CHOICES]
+        base_cfg = day_config_from_config(cfg, overrides=[modes[0]])
+        compare_fn = run_compare_day_backtests
+    else:
+        modes = normalize_modes(strategies or [])
+        if not modes:
+            modes = [k for k, _ in STRATEGY_CHOICES]
+        base_cfg = strategy_from_config(cfg, overrides=[modes[0]])
+        compare_fn = run_compare_backtests
     tickers = normalize_symbols(symbols) if symbols else selected_universe(cfg)
     if len(tickers) < 2:
         raise ValueError("Select at least 2 tickers")
-    base_cfg = strategy_from_config(cfg, overrides=[modes[0]])
-    comparisons = run_compare_backtests(
+    comparisons = compare_fn(
         symbols=tickers,
         start=start_s,
         end=end_s,
@@ -513,12 +689,13 @@ def _run_compare_job(
     )
     winner = comparisons[0] if comparisons else None
     if winner:
-        save_selected_strategies([winner["id"]])
+        save_selected_strategies([winner["id"]], method=method)
 
     out_dir = ARTIFACTS_DIR
     out_dir.mkdir(parents=True, exist_ok=True)
     summary = {
         "mode": "compare",
+        "method": method,
         "start": start_s,
         "end": end_s,
         "winner": winner["id"] if winner else None,
@@ -538,6 +715,7 @@ def _run_compare_job(
     payload = {
         "ok": True,
         "mode": "compare",
+        "method": method,
         "ran_at": datetime.now(timezone.utc).isoformat(),
         "start": start_s,
         "end": end_s,
@@ -574,38 +752,73 @@ def _run_backtest_job(
     strategies: list[str] | None = None,
     compare: bool = False,
     symbols: list[str] | None = None,
+    method: str | None = None,
 ) -> dict[str, Any]:
+    cfg = load_config()
+    method = normalize_method(method or selected_method(cfg))
     if compare:
         return _run_compare_job(
-            start, end, seed_chart, strategies=strategies, symbols=symbols
+            start,
+            end,
+            seed_chart,
+            strategies=strategies,
+            symbols=symbols,
+            method=method,
         )
 
-    cfg = load_config()
     bt_cfg = cfg.get("backtest", {})
     start_s = start or bt_cfg.get("start", "2023-01-01")
     end_s = end or bt_cfg.get("end", "2025-12-01")
-    modes = normalize_modes(strategies or [])
-    if not modes and strategy:
-        if str(strategy).lower() == "ensemble":
-            modes = list(DEFAULT_ENSEMBLE)
-        else:
-            modes = normalize_modes([strategy])
-    if modes:
-        save_selected_strategies(modes)
-    tickers = normalize_symbols(symbols) if symbols else selected_universe(cfg)
-    if len(tickers) < 2:
-        raise ValueError("Select at least 2 tickers")
-    if symbols:
-        save_selected_universe(tickers)
-    strat_cfg = strategy_from_config(cfg, overrides=modes or None, override=strategy)
-    result = run_backtest(
-        symbols=tickers,
-        start=start_s,
-        end=end_s,
-        starting_capital=float(cfg["starting_capital"]),
-        strategy_cfg=strat_cfg,
-        rebalance_every_n_days=int(bt_cfg.get("rebalance_every_n_days", 1)),
-    )
+    if method == "day":
+        modes = normalize_day_modes(strategies or [])
+        if not modes and strategy:
+            if str(strategy).lower() == "ensemble":
+                modes = list(DEFAULT_DAY_ENSEMBLE)
+            else:
+                modes = normalize_day_modes([strategy])
+        if modes:
+            save_selected_strategies(modes, method="day")
+        day_cfg = day_config_from_config(cfg, overrides=modes or None, override=strategy)
+        active = day_cfg.active_modes()
+        tickers = normalize_symbols(symbols) if symbols else selected_universe(cfg)
+        if len(tickers) < 2:
+            raise ValueError("Select at least 2 tickers")
+        if symbols:
+            save_selected_universe(tickers)
+        result = run_day_backtest(
+            symbols=tickers,
+            start=start_s,
+            end=end_s,
+            starting_capital=float(cfg["starting_capital"]),
+            day_cfg=day_cfg,
+            rebalance_every_n_days=int(bt_cfg.get("rebalance_every_n_days", 1)),
+        )
+        strat_name = day_cfg.name
+    else:
+        modes = normalize_modes(strategies or [])
+        if not modes and strategy:
+            if str(strategy).lower() == "ensemble":
+                modes = list(DEFAULT_ENSEMBLE)
+            else:
+                modes = normalize_modes([strategy])
+        if modes:
+            save_selected_strategies(modes, method="options")
+        tickers = normalize_symbols(symbols) if symbols else selected_universe(cfg)
+        if len(tickers) < 2:
+            raise ValueError("Select at least 2 tickers")
+        if symbols:
+            save_selected_universe(tickers)
+        strat_cfg = strategy_from_config(cfg, overrides=modes or None, override=strategy)
+        active = strat_cfg.active_modes()
+        result = run_backtest(
+            symbols=tickers,
+            start=start_s,
+            end=end_s,
+            starting_capital=float(cfg["starting_capital"]),
+            strategy_cfg=strat_cfg,
+            rebalance_every_n_days=int(bt_cfg.get("rebalance_every_n_days", 1)),
+        )
+        strat_name = strat_cfg.name
 
     out_dir = ARTIFACTS_DIR
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -627,12 +840,13 @@ def _run_backtest_job(
 
     payload = {
         "ok": True,
-        "mode": "ensemble" if len(strat_cfg.active_modes()) > 1 else "single",
+        "mode": "ensemble" if len(active) > 1 else "single",
+        "method": method,
         "ran_at": datetime.now(timezone.utc).isoformat(),
         "start": start_s,
         "end": end_s,
-        "strategy": strat_cfg.name,
-        "strategies": strat_cfg.active_modes(),
+        "strategy": strat_name,
+        "strategies": active,
         "universe": tickers,
         "metrics": result.metrics,
         "equity_curve": equity_points,
@@ -661,6 +875,32 @@ async def api_backtest_get():
     return JSONResponse(cached)
 
 
+@app.post("/api/method")
+async def api_method_set(body: MethodRequest):
+    try:
+        method = save_selected_method(body.method)
+        if body.strategies is not None:
+            save_selected_strategies(body.strategies, method=method)
+        else:
+            # Ensure persisted strategies match the method defaults if empty.
+            modes = selected_strategies(method=method)
+            save_selected_strategies(modes, method=method)
+        return JSONResponse(
+            {
+                "ok": True,
+                "method": method,
+                "strategies": selected_strategies(method=method),
+                "strategy_choices": [
+                    {"id": k, "label": v} for k, v in strategy_choices_for(method)
+                ],
+            }
+        )
+    except ValueError as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+    except Exception as exc:  # noqa: BLE001
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+
+
 @app.post("/api/backtest")
 async def api_backtest_run(body: BacktestRequest):
     if runtime["backtest_busy"]:
@@ -679,6 +919,7 @@ async def api_backtest_run(body: BacktestRequest):
             body.strategies,
             body.compare,
             body.symbols,
+            body.method,
         )
         return JSONResponse(payload)
     except Exception as exc:  # noqa: BLE001

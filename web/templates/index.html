@@ -78,10 +78,23 @@
     <section class="panel sim-panel" aria-label="Historical simulation">
       <div class="panel-head">
         <h2>Historical simulation</h2>
-        <p>Replay past prices with synthetic options</p>
+        <p id="sim-subtitle">Replay past prices with synthetic options</p>
       </div>
       <form id="sim-form" class="sim-form">
         <div class="strategy-block">
+          <div class="strategy-head">
+            <span>Trading method</span>
+          </div>
+          <div class="sim-mode method-mode" role="radiogroup" aria-label="Trading method">
+            <label class="mode-pick on">
+              <input type="radio" name="trade-method" value="options" checked />
+              <span>Options — defined-risk call/put spreads</span>
+            </label>
+            <label class="mode-pick">
+              <input type="radio" name="trade-method" value="day" />
+              <span>Day trading — auto equity long/short (1-day holds)</span>
+            </label>
+          </div>
           <div class="strategy-head">
             <span>Models</span>
             <div class="strategy-actions">
@@ -133,7 +146,7 @@
       </div>
     </section>
 
-    <section class="panel" aria-label="Options metrics desk">
+    <section class="panel" id="metrics-panel" aria-label="Options metrics desk">
       <div class="panel-head">
         <h2>Options metrics</h2>
         <button type="button" id="refresh-metrics" class="btn">Refresh scan</button>
@@ -180,7 +193,7 @@
         </div>
         <div class="table-wrap">
           <table>
-            <thead>
+            <thead id="open-head">
               <tr>
                 <th>ID</th>
                 <th>Ticker</th>
