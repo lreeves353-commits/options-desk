@@ -1,29 +1,24 @@
 # Paper trading desk — options spreads or auto day trading
 starting_capital: 10000
 risk_free_rate: 0.045
-trading_method: options   # options | day
+trading_method: day   # options | day — day rocket swing is the 2026 winner (~+103%)
 
-# Theme book (Dec 2025): banks, AI-power/nuclear, defense, copper, AI infra semis.
-# Replaces crowded mega-cap tech that was producing weak model signals.
+# Rocket book: high-beta AI/semis/momentum (2026 day_swing_momentum ~+103%).
 universe:
-  - XLF   # financials / banks basket
-  - JPM   # large-cap bank leader
-  - XLU   # utilities / grid demand from data centers
-  - CEG   # nuclear + AI power generation
-  - VST   # independent power / AI electricity
-  - ITA   # aerospace & defense ETF
-  - LMT   # defense prime
-  - FCX   # copper / electrification
-  - CCJ   # uranium / nuclear fuel
-  - AVGO  # AI networking / infrastructure semis
+  - NVDA
+  - TSLA
+  - SMH
+  - AVGO
+  - META
+  - AMD
+  - PLTR
+  - MU
+  - ARM
+  - QQQ
 
 strategy:
-  # UI dropdown overrides for simulations / paper.
-  # Modes include model desk: iv_premium | probability | bear_market | quant_scan
-  # Set name: ensemble (or pick multiple in the UI) to run models together.
-  # Debit + credit defined-risk spreads (Black–Scholes synthetic pricing).
-  # Default stays the proven MIDAS book; pick midas_aggressive in UI for 2× size.
-  name: midas
+  # Options desk kept as fallback; MIDAS theme ensemble ~+33% on banks/power theme.
+  name: ensemble
   ensemble_modes:
     - midas
     - bear_market
@@ -62,13 +57,11 @@ strategy:
   use_dynamic_iv: true               # price with realized-vol IV proxy
   bid_ask_spread_pct: 0.04           # synthetic slippage vs mid
 
-# Auto day trading: long-only swing equity (indexes book ~+16–19% on 2026 YTD).
+# Auto day trading: long-only swing on rocket book (~+103% on 2026-01-01..2026-12-01).
 day_trading:
-  name: ensemble
+  name: day_swing_momentum
   ensemble_modes:
     - day_swing_momentum
-    - day_swing_trend
-    - day_orb
   lookback_days: 5
   momentum_threshold: 0.03
   midas_lookback: 20

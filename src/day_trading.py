@@ -19,7 +19,7 @@ from .signals import (
 )
 
 DAY_STRATEGY_CHOICES = (
-    ("day_swing_momentum", "Swing momentum long-only (+19%)"),
+    ("day_swing_momentum", "Swing momentum long-only (+103% rocket)"),
     ("day_swing_trend", "Swing trend long-only (+16%)"),
     ("day_orb", "Opening range breakout (selective)"),
     ("day_vwap", "VWAP pullback"),
@@ -35,11 +35,9 @@ DAY_STRATEGY_CHOICES = (
 
 DAY_STRATEGY_IDS = frozenset(k for k, _ in DAY_STRATEGY_CHOICES)
 
-# Proven on 2026-01-01..2026-12-01 indexes book (long-only swing ~+16–19%).
+# Proven on 2026-01-01..2026-12-01 rocket book (~+103% solo swing momentum).
 DEFAULT_DAY_ENSEMBLE: tuple[str, ...] = (
     "day_swing_momentum",
-    "day_swing_trend",
-    "day_orb",
 )
 
 

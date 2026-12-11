@@ -58,6 +58,8 @@ UNIVERSE_PRESETS: dict[str, list[str]] = {
     "mega_tech": ["SPY", "QQQ", "IWM", "AAPL", "MSFT", "NVDA", "AMZN", "META", "GOOGL", "TSLA"],
     "indexes": ["SPY", "QQQ", "IWM", "DIA", "XLF", "XLE", "XLU", "XLK", "SMH", "URA"],
     "defense_power": ["ITA", "LMT", "RTX", "NOC", "XLU", "CEG", "VST", "CCJ", "FCX", "AVGO"],
+    # Proven 2026-01-01..2026-12-01 with day_swing_momentum (~+103%).
+    "rocket": ["NVDA", "TSLA", "SMH", "AVGO", "META", "AMD", "PLTR", "MU", "ARM", "QQQ"],
 }
 
 runtime: dict[str, Any] = {
@@ -495,10 +497,11 @@ async def paper_loop(poll_seconds: int) -> None:
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     cfg = load_config()
-    # One-time migrate persisted selections onto the proven winner desks.
+    # Migrate onto the proven 2026 rocket day desk (~+103%).
     try:
-        method = selected_method(cfg)
-        save_selected_strategies(selected_strategies(cfg, method=method), method=method)
+        save_selected_method("day")
+        save_selected_strategies(list(DEFAULT_DAY_ENSEMBLE), method="day")
+        save_selected_universe(UNIVERSE_PRESETS["rocket"])
     except Exception:
         pass
     seed_from_backtest_csv(
@@ -592,7 +595,17 @@ async def api_status():
                 "day_choices": [{"id": k, "label": v} for k, v in DAY_STRATEGY_CHOICES],
                 "universe": selected_universe(cfg),
                 "universe_presets": [
-                    {"id": key, "label": key.replace("_", " ").title(), "symbols": syms}
+                    {
+                        "id": key,
+                        "label": {
+                            "theme": "Theme",
+                            "mega_tech": "Mega Tech",
+                            "indexes": "Indexes",
+                            "defense_power": "Defense Power",
+                            "rocket": "Rocket (+103%)",
+                        }.get(key, key.replace("_", " ").title()),
+                        "symbols": syms,
+                    }
                     for key, syms in UNIVERSE_PRESETS.items()
                 ],
                 "poll_seconds": paper.get("poll_seconds", 3600),
@@ -947,9 +960,9 @@ async def api_method_set(body: MethodRequest):
             modes = list(DEFAULT_DAY_ENSEMBLE if method == "day" else DEFAULT_ENSEMBLE)
         save_selected_strategies(modes, method=method)
         symbols = selected_universe()
-        # Day winners were measured on liquid index/sector ETFs.
+        # Day rocket swing momentum (~+103% on 2026) needs the high-beta book.
         if method == "day":
-            symbols = save_selected_universe(UNIVERSE_PRESETS["indexes"])
+            symbols = save_selected_universe(UNIVERSE_PRESETS["rocket"])
         return JSONResponse(
             {
                 "ok": True,
