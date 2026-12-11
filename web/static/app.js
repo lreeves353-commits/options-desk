@@ -4,6 +4,16 @@ const money = (n) =>
 const pct = (n) => `${n >= 0 ? "+" : ""}${Number(n).toFixed(2)}%`;
 
 let chart;
+let universeSymbols = [];
+let universePresets = [];
+let universeDirty = false;
+
+function normalizeTicker(raw) {
+  return String(raw || "")
+    .trim()
+    .toUpperCase()
+    .replace(/[^A-Z0-9.\-^]/g, "");
+}
 
 function ensureChart(labels, values) {
   const ctx = document.getElementById("equity-chart");
@@ -100,6 +110,139 @@ function renderStrategyPicks(choices, selected) {
       el.closest("label")?.classList.toggle("on", el.checked);
     });
   });
+}
+
+function setUniverseStatus(msg) {
+  const el = document.getElementById("universe-status");
+  if (el) el.textContent = msg;
+}
+
+function renderUniversePresets(presets) {
+  const box = document.getElementById("universe-presets");
+  if (!box) return;
+  universePresets = Array.isArray(presets) ? presets : [];
+  box.innerHTML = universePresets
+    .map(
+      (p) =>
+        `<button type="button" class="btn ghost" data-preset="${p.id}">${p.label}</button>`
+    )
+    .join("");
+  box.querySelectorAll("button[data-preset]").forEach((btn) => {
+    btn.addEventListener("click", () => applyUniversePreset(btn.dataset.preset));
+  });
+}
+
+function renderUniverseChips(symbols) {
+  const box = document.getElementById("universe-chips");
+  if (!box) return;
+  universeSymbols = Array.isArray(symbols) ? [...symbols] : [];
+  if (!universeSymbols.length) {
+    box.innerHTML = `<span class="empty">No tickers yet — add at least two</span>`;
+    return;
+  }
+  box.innerHTML = universeSymbols
+    .map(
+      (sym) =>
+        `<span class="universe-chip"><span>${sym}</span><button type="button" data-remove="${sym}" aria-label="Remove ${sym}">×</button></span>`
+    )
+    .join("");
+  box.querySelectorAll("button[data-remove]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const sym = btn.dataset.remove;
+      universeSymbols = universeSymbols.filter((s) => s !== sym);
+      universeDirty = true;
+      renderUniverseChips(universeSymbols);
+      setUniverseStatus(`${universeSymbols.length} tickers · unsaved changes`);
+    });
+  });
+}
+
+function syncUniverseFromBot(bot) {
+  if (!bot) return;
+  if (Array.isArray(bot.universe_presets) && bot.universe_presets.length) {
+    const need =
+      !universePresets.length ||
+      universePresets.length !== bot.universe_presets.length ||
+      universePresets.some((p, i) => p.id !== bot.universe_presets[i]?.id);
+    if (need) renderUniversePresets(bot.universe_presets);
+  }
+  if (universeDirty) return;
+  if (Array.isArray(bot.universe)) {
+    const same =
+      universeSymbols.length === bot.universe.length &&
+      universeSymbols.every((s, i) => s === bot.universe[i]);
+    if (!same) {
+      renderUniverseChips(bot.universe);
+      setUniverseStatus(`${bot.universe.length} tickers active`);
+    }
+  }
+}
+
+async function saveUniverse(symbols, preset = null) {
+  const status = document.getElementById("universe-status");
+  const saveBtn = document.getElementById("universe-save");
+  if (saveBtn) saveBtn.disabled = true;
+  try {
+    const body = preset ? { preset } : { symbols };
+    const res = await fetch("/api/universe", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    const data = await res.json();
+    if (!res.ok || !data.ok) {
+      setUniverseStatus(data.error || "Could not save universe");
+      return false;
+    }
+    universeDirty = false;
+    renderUniverseChips(data.symbols || []);
+    setUniverseStatus(`Saved ${data.symbols.length} tickers · paper + sims will use this book`);
+    await refresh();
+    loadMetrics();
+    return true;
+  } catch (err) {
+    if (status) status.textContent = String(err);
+    return false;
+  } finally {
+    if (saveBtn) saveBtn.disabled = false;
+  }
+}
+
+async function applyUniversePreset(presetId) {
+  const preset = universePresets.find((p) => p.id === presetId);
+  if (!preset) return;
+  universeDirty = false;
+  renderUniverseChips(preset.symbols || []);
+  setUniverseStatus(`Applying ${preset.label}…`);
+  await saveUniverse(preset.symbols || [], preset.id);
+}
+
+function addUniverseTicker(raw) {
+  const parts = String(raw || "")
+    .split(/[\s,;]+/)
+    .map(normalizeTicker)
+    .filter(Boolean);
+  if (!parts.length) {
+    setUniverseStatus("Enter a ticker symbol");
+    return;
+  }
+  let added = 0;
+  for (const sym of parts) {
+    if (universeSymbols.includes(sym)) continue;
+    if (universeSymbols.length >= 30) {
+      setUniverseStatus("Max 30 tickers");
+      break;
+    }
+    universeSymbols.push(sym);
+    added += 1;
+  }
+  if (!added) {
+    setUniverseStatus("Already in the book");
+    return;
+  }
+  universeDirty = true;
+  renderUniverseChips(universeSymbols);
+  setUniverseStatus(`Added ${parts.join(", ")} · unsaved changes`);
 }
 
 function renderOpen(rows) {
@@ -278,6 +421,7 @@ async function refresh() {
   renderOpen(data.open_positions || []);
   renderClosed(data.closed_positions || []);
   renderFacts(data);
+  syncUniverseFromBot(bot);
 
   const picks = document.getElementById("strategy-picks");
   if (picks && Array.isArray(bot.strategy_choices) && bot.strategy_choices.length) {
@@ -449,6 +593,18 @@ async function runSimulation(event) {
     status.textContent = "Select at least one model";
     return;
   }
+  const symbols = [...universeSymbols];
+  if (symbols.length < 2) {
+    status.textContent = "Add at least 2 tickers in Tradable stocks";
+    return;
+  }
+  if (universeDirty) {
+    const saved = await saveUniverse(symbols);
+    if (!saved) {
+      status.textContent = "Save the ticker book before simulating";
+      return;
+    }
+  }
   const label = compare
     ? `all ${strategies.length} strategies separately`
     : strategies.length > 1
@@ -457,13 +613,13 @@ async function runSimulation(event) {
   btn.disabled = true;
   btn.textContent = "Simulating…";
   status.textContent = compare
-    ? `Comparing ${strategies.length} strategies on the same history…`
-    : `Running ${label} on historical data…`;
+    ? `Comparing ${strategies.length} strategies on ${symbols.length} tickers…`
+    : `Running ${label} on ${symbols.length} tickers…`;
   try {
     const res = await fetch("/api/backtest", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ start, end, strategies, compare, seed_chart: true }),
+      body: JSON.stringify({ start, end, strategies, symbols, compare, seed_chart: true }),
     });
     const data = await res.json();
     if (!res.ok || !data.ok) {
@@ -506,6 +662,16 @@ document.querySelectorAll('input[name="sim-mode"]').forEach((el) => {
       });
     }
   });
+});
+document.getElementById("universe-form")?.addEventListener("submit", (event) => {
+  event.preventDefault();
+  const input = document.getElementById("universe-input");
+  addUniverseTicker(input?.value || "");
+  if (input) input.value = "";
+  input?.focus();
+});
+document.getElementById("universe-save")?.addEventListener("click", () => {
+  saveUniverse(universeSymbols);
 });
 const metricsBtn = document.getElementById("refresh-metrics");
 if (metricsBtn) metricsBtn.addEventListener("click", loadMetrics);

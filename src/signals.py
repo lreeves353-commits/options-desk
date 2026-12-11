@@ -207,10 +207,19 @@ def pairs_signals(
     lookback: int = 20,
     min_spread: float = 0.05,
 ) -> list[tuple[str, str, float]]:
-    """Within sector: call relative winner, put relative loser."""
+    """Within sector: call relative winner, put relative loser.
+
+    Falls back to the full active universe when no predefined sector basket
+    has enough members (custom ticker lists from the UI).
+    """
     out: list[tuple[str, str, float]] = []
     used: set[str] = set()
-    for _group, members in SECTOR_GROUPS.items():
+    groups = list(SECTOR_GROUPS.items())
+    # Custom books: treat the whole panel as one relative-value basket.
+    if not any(sum(1 for s in members if s in panel.columns) >= 2 for _, members in groups):
+        groups = [("universe", list(panel.columns))]
+
+    for _group, members in groups:
         available: list[tuple[str, float]] = []
         for symbol in members:
             if symbol not in panel.columns or symbol in held or symbol in used:

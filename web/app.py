@@ -34,8 +34,17 @@ WEB_DIR = Path(__file__).resolve().parent
 DATA_DIR = ROOT / "data"
 BACKTEST_CACHE = DATA_DIR / "last_backtest.json"
 STRATEGY_FILE = DATA_DIR / "selected_strategy.json"
+UNIVERSE_FILE = DATA_DIR / "selected_universe.json"
 # Writable artifacts dir (Docker mounts ./output as :ro, so prefer data/)
 ARTIFACTS_DIR = DATA_DIR / "artifacts"
+
+# Named baskets the UI can one-click apply.
+UNIVERSE_PRESETS: dict[str, list[str]] = {
+    "theme": ["XLF", "JPM", "XLU", "CEG", "VST", "ITA", "LMT", "FCX", "CCJ", "AVGO"],
+    "mega_tech": ["SPY", "QQQ", "IWM", "AAPL", "MSFT", "NVDA", "AMZN", "META", "GOOGL", "TSLA"],
+    "indexes": ["SPY", "QQQ", "IWM", "DIA", "XLF", "XLE", "XLU", "XLK", "SMH", "URA"],
+    "defense_power": ["ITA", "LMT", "RTX", "NOC", "XLU", "CEG", "VST", "CCJ", "FCX", "AVGO"],
+}
 
 runtime: dict[str, Any] = {
     "started_at": None,
@@ -59,6 +68,10 @@ class BacktestRequest(BaseModel):
         default=None,
         description="one or more strategy ids to run together (ensemble) or compare",
     )
+    symbols: list[str] | None = Field(
+        default=None,
+        description="optional ticker list override for this simulation",
+    )
     compare: bool = Field(
         default=False,
         description="If true, simulate each selected strategy independently and rank them",
@@ -69,9 +82,52 @@ class BacktestRequest(BaseModel):
     )
 
 
+class UniverseRequest(BaseModel):
+    symbols: list[str] = Field(default_factory=list, description="tickers to trade")
+    preset: str | None = Field(
+        default=None,
+        description="optional named basket: theme | mega_tech | indexes | defense_power",
+    )
+
+
 def load_config() -> dict:
     with CONFIG_PATH.open() as f:
         return yaml.safe_load(f)
+
+
+def normalize_symbols(symbols: list[str] | tuple[str, ...] | None) -> list[str]:
+    """Uppercase ticker symbols, drop junk, keep order, cap size."""
+    if not symbols:
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in symbols:
+        sym = "".join(ch for ch in str(raw).strip().upper() if ch.isalnum() or ch in {".", "-", "^"})
+        if len(sym) < 1 or len(sym) > 12 or sym in seen:
+            continue
+        seen.add(sym)
+        out.append(sym)
+        if len(out) >= 30:
+            break
+    return out
+
+
+def selected_universe(cfg: dict | None = None) -> list[str]:
+    cfg = cfg or load_config()
+    saved = load_json(UNIVERSE_FILE, default={}) or {}
+    symbols = normalize_symbols(saved.get("symbols") or [])
+    if symbols:
+        return symbols
+    return normalize_symbols(cfg.get("universe") or []) or list(UNIVERSE_PRESETS["theme"])
+
+
+def save_selected_universe(symbols: list[str]) -> list[str]:
+    symbols = normalize_symbols(symbols)
+    if len(symbols) < 2:
+        raise ValueError("Select at least 2 tickers")
+    UNIVERSE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    UNIVERSE_FILE.write_text(json.dumps({"symbols": symbols}, indent=2))
+    return symbols
 
 
 def selected_strategies(cfg: dict | None = None) -> list[str]:
@@ -181,7 +237,7 @@ def run_cycle() -> dict:
     paper = cfg["paper"]
     try:
         snap = run_paper_once(
-            symbols=cfg["universe"],
+            symbols=selected_universe(cfg),
             starting_capital=float(cfg["starting_capital"]),
             strategy_cfg=strategy_from_config(cfg),
             state_file=str(ROOT / paper["state_file"]),
@@ -306,7 +362,11 @@ async def api_status():
                 "name": selected_strategy_name(cfg),
                 "strategies": selected_strategies(cfg),
                 "strategy_choices": [{"id": k, "label": v} for k, v in STRATEGY_CHOICES],
-                "universe": cfg["universe"],
+                "universe": selected_universe(cfg),
+                "universe_presets": [
+                    {"id": key, "label": key.replace("_", " ").title(), "symbols": syms}
+                    for key, syms in UNIVERSE_PRESETS.items()
+                ],
                 "poll_seconds": paper.get("poll_seconds", 3600),
                 "started_at": runtime["started_at"],
                 "last_cycle_at": runtime["last_cycle_at"],
@@ -349,7 +409,7 @@ async def api_cycle():
 def _fetch_universe_metrics() -> list[dict[str, Any]]:
     cfg = load_config()
     strat = strategy_from_config(cfg)
-    panel, _ = latest_market(cfg["universe"], max(strat.min_history_bars(), 280))
+    panel, _ = latest_market(selected_universe(cfg), max(strat.min_history_bars(), 280))
     if panel.empty:
         return []
     return universe_dashboard(
@@ -368,6 +428,41 @@ async def api_metrics():
         return JSONResponse({"ok": True, "rows": rows, "asof": datetime.now(timezone.utc).isoformat()})
     except Exception as exc:  # noqa: BLE001
         return JSONResponse({"ok": False, "error": str(exc), "rows": []}, status_code=500)
+
+
+@app.get("/api/universe")
+async def api_universe_get():
+    cfg = load_config()
+    return JSONResponse(
+        {
+            "ok": True,
+            "symbols": selected_universe(cfg),
+            "presets": [
+                {"id": key, "label": key.replace("_", " ").title(), "symbols": syms}
+                for key, syms in UNIVERSE_PRESETS.items()
+            ],
+        }
+    )
+
+
+@app.post("/api/universe")
+async def api_universe_set(body: UniverseRequest):
+    try:
+        if body.preset:
+            key = str(body.preset).strip().lower()
+            if key not in UNIVERSE_PRESETS:
+                return JSONResponse(
+                    {"ok": False, "error": f"Unknown preset: {body.preset}"},
+                    status_code=400,
+                )
+            symbols = save_selected_universe(UNIVERSE_PRESETS[key])
+        else:
+            symbols = save_selected_universe(body.symbols)
+        return JSONResponse({"ok": True, "symbols": symbols})
+    except ValueError as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+    except Exception as exc:  # noqa: BLE001
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
 
 
 def _seed_equity_chart(cfg: dict, equity_points: list[dict[str, Any]]) -> None:
@@ -394,6 +489,7 @@ def _run_compare_job(
     end: str | None,
     seed_chart: bool,
     strategies: list[str] | None = None,
+    symbols: list[str] | None = None,
 ) -> dict[str, Any]:
     cfg = load_config()
     bt_cfg = cfg.get("backtest", {})
@@ -402,9 +498,12 @@ def _run_compare_job(
     modes = normalize_modes(strategies or [])
     if not modes:
         modes = [k for k, _ in STRATEGY_CHOICES]
+    tickers = normalize_symbols(symbols) if symbols else selected_universe(cfg)
+    if len(tickers) < 2:
+        raise ValueError("Select at least 2 tickers")
     base_cfg = strategy_from_config(cfg, overrides=[modes[0]])
     comparisons = run_compare_backtests(
-        symbols=cfg["universe"],
+        symbols=tickers,
         start=start_s,
         end=end_s,
         starting_capital=float(cfg["starting_capital"]),
@@ -444,6 +543,7 @@ def _run_compare_job(
         "end": end_s,
         "strategy": "compare",
         "strategies": modes,
+        "universe": tickers,
         "winner": winner["id"] if winner else None,
         "metrics": winner["metrics"] if winner else {},
         "comparisons": [
@@ -473,9 +573,12 @@ def _run_backtest_job(
     strategy: str | None = None,
     strategies: list[str] | None = None,
     compare: bool = False,
+    symbols: list[str] | None = None,
 ) -> dict[str, Any]:
     if compare:
-        return _run_compare_job(start, end, seed_chart, strategies=strategies)
+        return _run_compare_job(
+            start, end, seed_chart, strategies=strategies, symbols=symbols
+        )
 
     cfg = load_config()
     bt_cfg = cfg.get("backtest", {})
@@ -489,9 +592,14 @@ def _run_backtest_job(
             modes = normalize_modes([strategy])
     if modes:
         save_selected_strategies(modes)
+    tickers = normalize_symbols(symbols) if symbols else selected_universe(cfg)
+    if len(tickers) < 2:
+        raise ValueError("Select at least 2 tickers")
+    if symbols:
+        save_selected_universe(tickers)
     strat_cfg = strategy_from_config(cfg, overrides=modes or None, override=strategy)
     result = run_backtest(
-        symbols=cfg["universe"],
+        symbols=tickers,
         start=start_s,
         end=end_s,
         starting_capital=float(cfg["starting_capital"]),
@@ -525,6 +633,7 @@ def _run_backtest_job(
         "end": end_s,
         "strategy": strat_cfg.name,
         "strategies": strat_cfg.active_modes(),
+        "universe": tickers,
         "metrics": result.metrics,
         "equity_curve": equity_points,
         "trades": trades,
@@ -569,6 +678,7 @@ async def api_backtest_run(body: BacktestRequest):
             body.strategy,
             body.strategies,
             body.compare,
+            body.symbols,
         )
         return JSONResponse(payload)
     except Exception as exc:  # noqa: BLE001

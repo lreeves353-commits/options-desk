@@ -45,6 +45,36 @@
       </div>
     </section>
 
+    <section class="panel" aria-label="Tradable stocks">
+      <div class="panel-head">
+        <h2>Tradable stocks</h2>
+        <p>Edit the book used by paper trading, metrics, and simulations</p>
+      </div>
+      <div class="universe-block">
+        <div class="strategy-head">
+          <span>Active tickers</span>
+          <div class="strategy-actions" id="universe-presets"></div>
+        </div>
+        <div class="universe-chips" id="universe-chips" aria-live="polite"></div>
+        <form id="universe-form" class="universe-form">
+          <label>
+            Add ticker
+            <input
+              type="text"
+              id="universe-input"
+              name="ticker"
+              placeholder="e.g. AMD, SMH, BA"
+              autocomplete="off"
+              spellcheck="false"
+            />
+          </label>
+          <button type="submit" id="universe-add" class="btn">Add</button>
+          <button type="button" id="universe-save" class="btn">Save book</button>
+        </form>
+        <p id="universe-status" class="sim-status">Load or add tickers, then save.</p>
+      </div>
+    </section>
+
     <section class="panel sim-panel" aria-label="Historical simulation">
       <div class="panel-head">
         <h2>Historical simulation</h2>
