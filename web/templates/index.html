@@ -32,20 +32,20 @@
   </header>
 
   <dialog id="auth-dialog" class="auth-dialog">
-    <form id="auth-form" method="dialog" class="auth-form">
+    <form id="auth-form" class="auth-form" action="#" novalidate>
       <h2 id="auth-title">Log in</h2>
       <p class="auth-hint">Create an account or sign in with email.</p>
       <label>
         Email
-        <input type="email" id="auth-email" name="email" autocomplete="username" required placeholder="you@example.com" />
+        <input type="email" id="auth-email" name="email" autocomplete="username" placeholder="you@example.com" />
       </label>
       <label>
         Password
-        <input type="password" id="auth-password" name="password" autocomplete="current-password" required minlength="8" />
+        <input type="password" id="auth-password" name="password" autocomplete="current-password" minlength="8" />
       </label>
       <p id="auth-error" class="error" hidden></p>
       <div class="auth-actions">
-        <button type="submit" id="auth-submit" class="btn" value="login">Log in</button>
+        <button type="submit" id="auth-submit" class="btn">Log in</button>
         <button type="button" id="auth-register" class="btn ghost">Create account</button>
         <button type="button" id="auth-cancel" class="btn ghost">Cancel</button>
       </div>

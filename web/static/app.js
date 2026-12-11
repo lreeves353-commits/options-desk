@@ -46,14 +46,51 @@ async function refreshAuth() {
   }
 }
 
-async function submitAuth(mode) {
-  const email = document.getElementById("auth-email")?.value?.trim() || "";
-  const password = document.getElementById("auth-password")?.value || "";
+function showAuthError(message) {
+  const err = document.getElementById("auth-error");
+  if (!err) return;
+  err.textContent = message || "Auth failed";
+  err.hidden = false;
+}
+
+function openAuthDialog() {
+  const dlg = document.getElementById("auth-dialog");
   const err = document.getElementById("auth-error");
   if (err) {
     err.hidden = true;
     err.textContent = "";
   }
+  if (!dlg) return;
+  if (typeof dlg.showModal === "function") {
+    if (!dlg.open) dlg.showModal();
+  } else {
+    dlg.setAttribute("open", "");
+  }
+  document.getElementById("auth-email")?.focus();
+}
+
+async function submitAuth(mode) {
+  const email = document.getElementById("auth-email")?.value?.trim() || "";
+  const password = document.getElementById("auth-password")?.value || "";
+  const submitBtn = document.getElementById("auth-submit");
+  const registerBtn = document.getElementById("auth-register");
+  if (!email || !email.includes("@")) {
+    showAuthError("Enter a valid email address");
+    document.getElementById("auth-email")?.focus();
+    return;
+  }
+  if (password.length < 8) {
+    showAuthError("Password must be at least 8 characters");
+    document.getElementById("auth-password")?.focus();
+    return;
+  }
+  const err = document.getElementById("auth-error");
+  if (err) {
+    err.hidden = true;
+    err.textContent = "";
+  }
+  if (submitBtn) submitBtn.disabled = true;
+  if (registerBtn) registerBtn.disabled = true;
   const path = mode === "register" ? "/api/auth/register" : "/api/auth/login";
   try {
     const res = await fetch(path, {
@@ -62,21 +99,24 @@ async function submitAuth(mode) {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ email, password }),
     });
-    const data = await res.json();
+    let data = {};
+    try {
+      data = await res.json();
+    } catch {
+      data = {};
+    }
     if (!res.ok || !data.ok) {
-      if (err) {
-        err.textContent = data.error || "Auth failed";
-        err.hidden = false;
-      }
+      showAuthError(data.error || (mode === "register" ? "Could not create account" : "Invalid email or password"));
       return;
     }
-    document.getElementById("auth-dialog")?.close();
+    document.getElementById("auth-dialog")?.close?.();
+    document.getElementById("auth-dialog")?.removeAttribute("open");
     setAccountUi(data.user || null);
   } catch (e) {
-    if (err) {
-      err.textContent = String(e);
-      err.hidden = false;
-    }
+    showAuthError(String(e));
+  } finally {
+    if (submitBtn) submitBtn.disabled = false;
+    if (registerBtn) registerBtn.disabled = false;
   }
 }
 
@@ -1012,20 +1052,27 @@ document.getElementById("universe-save")?.addEventListener("click", () => {
 const metricsBtn = document.getElementById("refresh-metrics");
 if (metricsBtn) metricsBtn.addEventListener("click", loadMetrics);
 
-document.getElementById("auth-open")?.addEventListener("click", () => {
-  const dlg = document.getElementById("auth-dialog");
-  const err = document.getElementById("auth-error");
-  if (err) err.hidden = true;
-  dlg?.showModal();
+document.getElementById("auth-open")?.addEventListener("click", (event) => {
+  event.preventDefault();
+  openAuthDialog();
 });
-document.getElementById("auth-cancel")?.addEventListener("click", () => {
-  document.getElementById("auth-dialog")?.close();
+document.getElementById("auth-cancel")?.addEventListener("click", (event) => {
+  event.preventDefault();
+  const dlg = document.getElementById("auth-dialog");
+  dlg?.close?.();
+  dlg?.removeAttribute("open");
 });
 document.getElementById("auth-form")?.addEventListener("submit", (event) => {
   event.preventDefault();
+  event.stopPropagation();
   submitAuth("login");
 });
-document.getElementById("auth-register")?.addEventListener("click", () => {
+document.getElementById("auth-submit")?.addEventListener("click", (event) => {
+  event.preventDefault();
+  submitAuth("login");
+});
+document.getElementById("auth-register")?.addEventListener("click", (event) => {
+  event.preventDefault();
   submitAuth("register");
 });
 document.getElementById("auth-logout")?.addEventListener("click", () => {
