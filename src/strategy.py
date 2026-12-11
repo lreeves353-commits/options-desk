@@ -24,7 +24,7 @@ from .signals import (
 )
 
 STRATEGY_CHOICES = (
-    ("midas_aggressive", "MIDAS levered — same signals, 2× risk (+?)"),
+    ("midas_aggressive", "MIDAS levered — 2× size / same signals"),
     ("midas", "MIDAS call + put spreads (+31%)"),
     ("bear_market", "Bear market model (+2%)"),
     ("mean_reversion", "Mean reversion (RSI + Bollinger)"),
@@ -543,11 +543,11 @@ class MomentumBullCallSpread:
         """Return (risk_per_trade, max_portfolio_risk, max_positions)."""
         mode = (source or self.cfg.name or "").lower()
         if mode in AGGRESSIVE_MODES or self.cfg.is_aggressive():
-            # ~2× the baseline 5%/20%/4 desk — amplify the winning MIDAS book.
+            # Same 4-slot MIDAS book, ~2× dollars per trade (extra slots hurt 2026).
             return (
                 max(self.cfg.risk_per_trade_pct, 0.10),
-                max(self.cfg.max_portfolio_risk_pct, 0.35),
-                max(self.cfg.max_positions, 5),
+                max(self.cfg.max_portfolio_risk_pct, 0.30),
+                self.cfg.max_positions,
             )
         return (
             self.cfg.risk_per_trade_pct,

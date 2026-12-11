@@ -873,7 +873,7 @@ async function switchTradeMethod(method) {
       status.textContent =
         next === "day"
           ? "Day trading: swing long-only winners + indexes book"
-          : "Options: MIDAS aggressive desk selected";
+          : "Options: MIDAS winner desk selected";
     }
     await refresh();
   } catch (err) {

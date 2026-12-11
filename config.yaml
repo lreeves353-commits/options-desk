@@ -22,10 +22,12 @@ strategy:
   # Modes include model desk: iv_premium | probability | bear_market | quant_scan
   # Set name: ensemble (or pick multiple in the UI) to run models together.
   # Debit + credit defined-risk spreads (Black–Scholes synthetic pricing).
-  # Levered MIDAS: same +31% signals/structure, ~2× risk budget.
-  name: midas_aggressive
+  # Default stays the proven MIDAS book; pick midas_aggressive in UI for 2× size.
+  name: midas
   ensemble_modes:
-    - midas_aggressive
+    - midas
+    - bear_market
+    - mean_reversion
   lookback_days: 20
   momentum_threshold: 0.03          # |20d return| ≥ 3% → call if +, put if −
   midas_lookback: 60                # MIDAS swing anchor window

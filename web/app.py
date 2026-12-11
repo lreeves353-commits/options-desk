@@ -254,15 +254,15 @@ def selected_strategies(cfg: dict | None = None, method: str | None = None) -> l
     if modes and not all(m.startswith("day_") for m in modes):
         return modes
     cfg_modes = normalize_modes(cfg.get("strategy", {}).get("ensemble_modes") or [])
-    name = saved.get("strategy") or cfg.get("strategy", {}).get("name") or "midas_aggressive"
+    name = saved.get("strategy") or cfg.get("strategy", {}).get("name") or "midas"
     name = str(name).lower()
     if name == "ensemble" or len(cfg_modes) > 1:
-        return cfg_modes or ["midas_aggressive"]
+        return cfg_modes or list(DEFAULT_ENSEMBLE)
     if cfg_modes:
         return cfg_modes
     if name in STRATEGY_IDS:
         return [name]
-    return ["midas_aggressive"]
+    return list(DEFAULT_ENSEMBLE)
 
 
 def selected_strategy_name(cfg: dict | None = None, method: str | None = None) -> str:
@@ -416,12 +416,12 @@ def strategy_from_config(
         dte_target=s["dte_target"],
         long_delta=s["long_delta"],
         short_delta=s["short_delta"],
-        max_positions=max(int(s["max_positions"]), 5) if aggressive else s["max_positions"],
+        max_positions=s["max_positions"],
         risk_per_trade_pct=(
             max(float(s["risk_per_trade_pct"]), 0.10) if aggressive else s["risk_per_trade_pct"]
         ),
         max_portfolio_risk_pct=(
-            max(float(s["max_portfolio_risk_pct"]), 0.35)
+            max(float(s["max_portfolio_risk_pct"]), 0.30)
             if aggressive
             else s["max_portfolio_risk_pct"]
         ),
@@ -944,9 +944,7 @@ async def api_method_set(body: MethodRequest):
         if body.strategies is not None:
             modes = body.strategies
         else:
-            modes = list(
-                DEFAULT_DAY_ENSEMBLE if method == "day" else ["midas_aggressive"]
-            )
+            modes = list(DEFAULT_DAY_ENSEMBLE if method == "day" else DEFAULT_ENSEMBLE)
         save_selected_strategies(modes, method=method)
         symbols = selected_universe()
         # Day winners were measured on liquid index/sector ETFs.
