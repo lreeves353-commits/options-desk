@@ -24,6 +24,7 @@ from .signals import (
 )
 
 STRATEGY_CHOICES = (
+    ("midas_aggressive", "MIDAS aggressive — short-dated / high size"),
     ("midas", "MIDAS call + put spreads (+31%)"),
     ("bear_market", "Bear market model (+2%)"),
     ("mean_reversion", "Mean reversion (RSI + Bollinger)"),
@@ -38,6 +39,9 @@ STRATEGY_CHOICES = (
 )
 
 STRATEGY_IDS = frozenset(k for k, _ in STRATEGY_CHOICES)
+
+# High-conviction MIDAS: shorter DTE, higher delta, larger risk budget.
+AGGRESSIVE_MODES = frozenset({"midas_aggressive"})
 
 # Proven on 2026-01-01..2026-12-01 theme book (~+33% ensemble).
 DEFAULT_ENSEMBLE: tuple[str, ...] = (
@@ -183,9 +187,13 @@ class StrategyConfig:
             return self.quant_lookback + 5
         if mode in {"iv_premium", "probability"}:
             return 260
-        if mode == "midas":
+        if mode in {"midas", "midas_aggressive"}:
             return self.midas_lookback + 5
         return self.lookback_days + 5
+
+    def is_aggressive(self) -> bool:
+        modes = self.active_modes()
+        return bool(modes) and all(m in AGGRESSIVE_MODES for m in modes)
 
 
 class MomentumBullCallSpread:
@@ -235,16 +243,22 @@ class MomentumBullCallSpread:
         out: list[tuple[str, float]] = []
         closes = panel[symbol]
 
-        if mode == "midas":
+        if mode in {"midas", "midas_aggressive"}:
             if volumes is None or symbol not in volumes.columns:
                 return out
             hist = closes.loc[:asof].dropna()
             vols = volumes[symbol].reindex(hist.index).fillna(0.0)
+            # Aggressive: wider touch band → more S/R bounce/reject entries.
+            touch = (
+                max(self.cfg.midas_touch_pct, 0.025)
+                if mode == "midas_aggressive"
+                else self.cfg.midas_touch_pct
+            )
             bull = midas_support_bounce_score(
-                hist, vols, self.cfg.midas_lookback, self.cfg.midas_touch_pct
+                hist, vols, self.cfg.midas_lookback, touch
             )
             bear = midas_resistance_reject_score(
-                hist, vols, self.cfg.midas_lookback, self.cfg.midas_touch_pct
+                hist, vols, self.cfg.midas_lookback, touch
             )
             if bull is not None:
                 out.append(("call", bull))
@@ -284,6 +298,14 @@ class MomentumBullCallSpread:
             out.append(("put", abs(mom)))
         return out
 
+    def _debit_structure_params(self) -> tuple[float, float, int]:
+        """Return (long_delta, short_delta, dte) for the active mode."""
+        mode = (self.cfg.name or "").lower()
+        if mode == "midas_aggressive":
+            # Closer-to-ATM long, wider wing, short-dated → more directional leverage.
+            return 0.70, 0.35, 21
+        return self.cfg.long_delta, self.cfg.short_delta, self.cfg.dte_target
+
     def _build_debit_spread(
         self,
         symbol: str,
@@ -295,11 +317,12 @@ class MomentumBullCallSpread:
         right = "C" if spread_type == "call" else "P"
         step = 1.0 if spot >= 50 else 0.5
         iv = sigma if sigma is not None else self.cfg.iv_annual
+        long_delta, short_delta, dte = self._debit_structure_params()
         long_k = strike_for_delta(
-            spot, self.cfg.long_delta, self.cfg.dte_target, self.cfg.risk_free_rate, iv, right, step
+            spot, long_delta, dte, self.cfg.risk_free_rate, iv, right, step
         )
         short_k = strike_for_delta(
-            spot, self.cfg.short_delta, self.cfg.dte_target, self.cfg.risk_free_rate, iv, right, step
+            spot, short_delta, dte, self.cfg.risk_free_rate, iv, right, step
         )
         if right == "C":
             if short_k <= long_k:
@@ -309,10 +332,10 @@ class MomentumBullCallSpread:
                 long_k = short_k + step
 
         long_q = make_quote(
-            symbol, spot, long_k, self.cfg.dte_target, self.cfg.risk_free_rate, iv, right, self.cfg.bid_ask_spread_pct
+            symbol, spot, long_k, dte, self.cfg.risk_free_rate, iv, right, self.cfg.bid_ask_spread_pct
         )
         short_q = make_quote(
-            symbol, spot, short_k, self.cfg.dte_target, self.cfg.risk_free_rate, iv, right, self.cfg.bid_ask_spread_pct
+            symbol, spot, short_k, dte, self.cfg.risk_free_rate, iv, right, self.cfg.bid_ask_spread_pct
         )
         debit = long_q.ask - short_q.bid
         width = abs(short_k - long_k)
@@ -323,7 +346,7 @@ class MomentumBullCallSpread:
             momentum=score,
             long_strike=long_k,
             short_strike=short_k,
-            dte=self.cfg.dte_target,
+            dte=dte,
             debit_ask=debit,
             long_ask=long_q.ask,
             short_bid=short_q.bid,
@@ -521,16 +544,38 @@ class MomentumBullCallSpread:
         out.sort(key=lambda s: s.momentum, reverse=True)
         return out
 
-    def size_contracts(self, equity: float, risk_per_contract: float) -> int:
+    def _risk_budget_pcts(self, source: str = "") -> tuple[float, float, int]:
+        """Return (risk_per_trade, max_portfolio_risk, max_positions)."""
+        mode = (source or self.cfg.name or "").lower()
+        if mode in AGGRESSIVE_MODES or self.cfg.is_aggressive():
+            return (
+                max(self.cfg.risk_per_trade_pct, 0.12),
+                max(self.cfg.max_portfolio_risk_pct, 0.45),
+                max(self.cfg.max_positions, 6),
+            )
+        return (
+            self.cfg.risk_per_trade_pct,
+            self.cfg.max_portfolio_risk_pct,
+            self.cfg.max_positions,
+        )
+
+    def size_contracts(
+        self, equity: float, risk_per_contract: float, source: str = ""
+    ) -> int:
         if risk_per_contract <= 0:
             return 0
-        risk_budget = equity * self.cfg.risk_per_trade_pct
-        remaining = equity * self.cfg.max_portfolio_risk_pct - self.open_risk()
+        risk_pct, port_pct, _ = self._risk_budget_pcts(source)
+        risk_budget = equity * risk_pct
+        remaining = equity * port_pct - self.open_risk()
         budget = max(0.0, min(risk_budget, remaining))
         return int(budget // risk_per_contract)
 
     def open_from_signal(self, signal: Signal, asof: date, equity: float) -> Position | None:
-        if len(self.open_positions) >= self.cfg.max_positions:
+        source = signal.source or (
+            self.cfg.active_modes()[0] if self.cfg.active_modes() else ""
+        )
+        _, _, max_pos = self._risk_budget_pcts(source)
+        if len(self.open_positions) >= max_pos:
             return None
 
         if signal.structure == "credit":
@@ -538,7 +583,7 @@ class MomentumBullCallSpread:
         else:
             risk_per = signal.debit_ask * 100.0
 
-        contracts = self.size_contracts(equity, risk_per)
+        contracts = self.size_contracts(equity, risk_per, source)
         if contracts < 1:
             return None
 
@@ -567,7 +612,7 @@ class MomentumBullCallSpread:
             max_risk=risk_per * contracts,
             spread_type=signal.spread_type,
             structure=signal.structure,
-            source=signal.source or (self.cfg.active_modes()[0] if self.cfg.active_modes() else ""),
+            source=source,
         )
         self.positions.append(pos)
         return pos
@@ -629,12 +674,17 @@ class MomentumBullCallSpread:
         else:
             pnl_pct = (mark - pos.debit_paid) / pos.debit_paid
 
+        aggressive = (pos.source or "").lower() in AGGRESSIVE_MODES or self.cfg.is_aggressive()
+        take_profit = max(self.cfg.take_profit_pct, 0.90) if aggressive else self.cfg.take_profit_pct
+        stop_loss = min(self.cfg.stop_loss_pct, 0.40) if aggressive else self.cfg.stop_loss_pct
+        min_dte = 3 if aggressive else self.cfg.min_dte_to_hold
+
         reason = ""
-        if pnl_pct >= self.cfg.take_profit_pct:
+        if pnl_pct >= take_profit:
             reason = "take_profit"
-        elif pnl_pct <= -self.cfg.stop_loss_pct:
+        elif pnl_pct <= -stop_loss:
             reason = "stop_loss"
-        elif dte <= self.cfg.min_dte_to_hold:
+        elif dte <= min_dte:
             reason = "time_exit"
 
         if not reason:

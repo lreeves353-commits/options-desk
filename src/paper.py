@@ -161,7 +161,10 @@ def run_paper_once(
         for signal in strat.generate_signals(
             hist_panel, hist_panel.index[-1], held, volumes=hist_vol
         ):
-            if len(strat.open_positions) >= strategy_cfg.max_positions:
+            _, _, max_pos = strat._risk_budget_pcts(
+                signal.source or strategy_cfg.name
+            )
+            if len(strat.open_positions) >= max_pos:
                 break
             pos = strat.open_from_signal(signal, asof, equity)
             if pos is None:

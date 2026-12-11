@@ -101,7 +101,7 @@ def _run_backtest_on_panel_uncached(
     price = panel.to_numpy(dtype=float, copy=False)
     col_of = {c: j for j, c in enumerate(panel.columns)}
     reb = max(rebalance_every_n_days, 1)
-    max_pos = strategy_cfg.max_positions
+    _, _, max_pos = strat._risk_budget_pcts()
 
     for i, ts in enumerate(dates):
         asof: date = ts.date()

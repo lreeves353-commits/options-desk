@@ -247,21 +247,22 @@ def selected_strategies(cfg: dict | None = None, method: str | None = None) -> l
         or (
             {"iv_premium", "probability", "quant_scan"} <= set(modes)
             and "midas" not in modes
+            and "midas_aggressive" not in modes
         )
     ):
         modes = []
     if modes and not all(m.startswith("day_") for m in modes):
         return modes
     cfg_modes = normalize_modes(cfg.get("strategy", {}).get("ensemble_modes") or [])
-    name = saved.get("strategy") or cfg.get("strategy", {}).get("name") or "midas"
+    name = saved.get("strategy") or cfg.get("strategy", {}).get("name") or "midas_aggressive"
     name = str(name).lower()
     if name == "ensemble" or len(cfg_modes) > 1:
-        return cfg_modes or list(DEFAULT_ENSEMBLE)
+        return cfg_modes or ["midas_aggressive"]
     if cfg_modes:
         return cfg_modes
     if name in STRATEGY_IDS:
         return [name]
-    return list(DEFAULT_ENSEMBLE)
+    return ["midas_aggressive"]
 
 
 def selected_strategy_name(cfg: dict | None = None, method: str | None = None) -> str:
@@ -387,6 +388,7 @@ def strategy_from_config(
     if not modes:
         modes = selected_strategies(cfg)
     name = "ensemble" if len(modes) > 1 else modes[0]
+    aggressive = len(modes) == 1 and modes[0] == "midas_aggressive"
     return StrategyConfig(
         name=name,
         ensemble_modes=modes if len(modes) > 1 else [],
@@ -414,12 +416,22 @@ def strategy_from_config(
         dte_target=s["dte_target"],
         long_delta=s["long_delta"],
         short_delta=s["short_delta"],
-        max_positions=s["max_positions"],
-        risk_per_trade_pct=s["risk_per_trade_pct"],
-        max_portfolio_risk_pct=s["max_portfolio_risk_pct"],
-        take_profit_pct=s["take_profit_pct"],
-        stop_loss_pct=s["stop_loss_pct"],
-        min_dte_to_hold=s["min_dte_to_hold"],
+        max_positions=max(int(s["max_positions"]), 6) if aggressive else s["max_positions"],
+        risk_per_trade_pct=(
+            max(float(s["risk_per_trade_pct"]), 0.12) if aggressive else s["risk_per_trade_pct"]
+        ),
+        max_portfolio_risk_pct=(
+            max(float(s["max_portfolio_risk_pct"]), 0.45)
+            if aggressive
+            else s["max_portfolio_risk_pct"]
+        ),
+        take_profit_pct=(
+            max(float(s["take_profit_pct"]), 0.90) if aggressive else s["take_profit_pct"]
+        ),
+        stop_loss_pct=(
+            min(float(s["stop_loss_pct"]), 0.40) if aggressive else s["stop_loss_pct"]
+        ),
+        min_dte_to_hold=3 if aggressive else s["min_dte_to_hold"],
         iv_annual=s["iv_annual"],
         use_dynamic_iv=bool(s.get("use_dynamic_iv", True)),
         bid_ask_spread_pct=s["bid_ask_spread_pct"],
@@ -936,7 +948,9 @@ async def api_method_set(body: MethodRequest):
         if body.strategies is not None:
             modes = body.strategies
         else:
-            modes = list(DEFAULT_DAY_ENSEMBLE if method == "day" else DEFAULT_ENSEMBLE)
+            modes = list(
+                DEFAULT_DAY_ENSEMBLE if method == "day" else ["midas_aggressive"]
+            )
         save_selected_strategies(modes, method=method)
         symbols = selected_universe()
         # Day winners were measured on liquid index/sector ETFs.

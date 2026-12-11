@@ -22,12 +22,10 @@ strategy:
   # Modes include model desk: iv_premium | probability | bear_market | quant_scan
   # Set name: ensemble (or pick multiple in the UI) to run models together.
   # Debit + credit defined-risk spreads (Black–Scholes synthetic pricing).
-  # Winner desk on 2026-01-01..2026-12-01 theme book (~+33%).
-  name: ensemble
+  # Aggressive MIDAS: 21 DTE, higher delta, 12% risk/trade (more leverage than +31% desk).
+  name: midas_aggressive
   ensemble_modes:
-    - midas
-    - bear_market
-    - mean_reversion
+    - midas_aggressive
   lookback_days: 20
   momentum_threshold: 0.03          # |20d return| ≥ 3% → call if +, put if −
   midas_lookback: 60                # MIDAS swing anchor window
