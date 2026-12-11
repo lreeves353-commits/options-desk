@@ -16,7 +16,7 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel, Field
 
-from src.backtest import run_backtest
+from src.backtest import run_backtest, run_compare_backtests
 from src.history import load_equity_history, load_json, seed_from_backtest_csv
 from src.options_metrics import universe_dashboard
 from src.paper import latest_market, run_paper_once
@@ -57,7 +57,11 @@ class BacktestRequest(BaseModel):
     )
     strategies: list[str] | None = Field(
         default=None,
-        description="one or more strategy ids to run together",
+        description="one or more strategy ids to run together (ensemble) or compare",
+    )
+    compare: bool = Field(
+        default=False,
+        description="If true, simulate each selected strategy independently and rank them",
     )
     seed_chart: bool = Field(
         default=True,
@@ -366,13 +370,113 @@ async def api_metrics():
         return JSONResponse({"ok": False, "error": str(exc), "rows": []}, status_code=500)
 
 
+def _seed_equity_chart(cfg: dict, equity_points: list[dict[str, Any]]) -> None:
+    hist_path = ROOT / cfg["paper"].get("equity_history_file", "data/equity_history.jsonl")
+    hist_path.parent.mkdir(parents=True, exist_ok=True)
+    with hist_path.open("w") as out:
+        for point in equity_points:
+            out.write(
+                json.dumps(
+                    {
+                        "ts": point["ts"],
+                        "equity": point["equity"],
+                        "cash": point["equity"],
+                        "open_positions": 0,
+                        "source": "backtest",
+                    }
+                )
+                + "\n"
+            )
+
+
+def _run_compare_job(
+    start: str | None,
+    end: str | None,
+    seed_chart: bool,
+    strategies: list[str] | None = None,
+) -> dict[str, Any]:
+    cfg = load_config()
+    bt_cfg = cfg.get("backtest", {})
+    start_s = start or bt_cfg.get("start", "2023-01-01")
+    end_s = end or bt_cfg.get("end", "2025-12-01")
+    modes = normalize_modes(strategies or [])
+    if not modes:
+        modes = [k for k, _ in STRATEGY_CHOICES]
+    base_cfg = strategy_from_config(cfg, overrides=[modes[0]])
+    comparisons = run_compare_backtests(
+        symbols=cfg["universe"],
+        start=start_s,
+        end=end_s,
+        starting_capital=float(cfg["starting_capital"]),
+        base_cfg=base_cfg,
+        strategy_ids=modes,
+        rebalance_every_n_days=int(bt_cfg.get("rebalance_every_n_days", 1)),
+    )
+    winner = comparisons[0] if comparisons else None
+    if winner:
+        save_selected_strategies([winner["id"]])
+
+    out_dir = ARTIFACTS_DIR
+    out_dir.mkdir(parents=True, exist_ok=True)
+    summary = {
+        "mode": "compare",
+        "start": start_s,
+        "end": end_s,
+        "winner": winner["id"] if winner else None,
+        "rows": [
+            {
+                "id": row["id"],
+                "label": row["label"],
+                "metrics": row["metrics"],
+            }
+            for row in comparisons
+        ],
+    }
+    (out_dir / "compare_metrics.json").write_text(json.dumps(summary, indent=2))
+    if winner:
+        (out_dir / "metrics.json").write_text(json.dumps(winner["metrics"], indent=2))
+
+    payload = {
+        "ok": True,
+        "mode": "compare",
+        "ran_at": datetime.now(timezone.utc).isoformat(),
+        "start": start_s,
+        "end": end_s,
+        "strategy": "compare",
+        "strategies": modes,
+        "winner": winner["id"] if winner else None,
+        "metrics": winner["metrics"] if winner else {},
+        "comparisons": [
+            {
+                "id": row["id"],
+                "label": row["label"],
+                "metrics": row["metrics"],
+            }
+            for row in comparisons
+        ],
+        "equity_curve": winner["equity_curve"] if winner else [],
+        "trades": [],
+    }
+    BACKTEST_CACHE.parent.mkdir(parents=True, exist_ok=True)
+    BACKTEST_CACHE.write_text(json.dumps(payload, indent=2, default=str))
+
+    if seed_chart and winner and winner.get("equity_curve"):
+        _seed_equity_chart(cfg, winner["equity_curve"])
+
+    return payload
+
+
 def _run_backtest_job(
     start: str | None,
     end: str | None,
     seed_chart: bool,
     strategy: str | None = None,
     strategies: list[str] | None = None,
+    compare: bool = False,
 ) -> dict[str, Any]:
+    if compare:
+        return _run_compare_job(start, end, seed_chart, strategies=strategies)
+
     cfg = load_config()
     bt_cfg = cfg.get("backtest", {})
     start_s = start or bt_cfg.get("start", "2023-01-01")
@@ -415,6 +519,7 @@ def _run_backtest_job(
 
     payload = {
         "ok": True,
+        "mode": "ensemble" if len(strat_cfg.active_modes()) > 1 else "single",
         "ran_at": datetime.now(timezone.utc).isoformat(),
         "start": start_s,
         "end": end_s,
@@ -423,27 +528,13 @@ def _run_backtest_job(
         "metrics": result.metrics,
         "equity_curve": equity_points,
         "trades": trades,
+        "comparisons": [],
     }
     BACKTEST_CACHE.parent.mkdir(parents=True, exist_ok=True)
     BACKTEST_CACHE.write_text(json.dumps(payload, indent=2, default=str))
 
     if seed_chart:
-        hist_path = ROOT / cfg["paper"].get("equity_history_file", "data/equity_history.jsonl")
-        hist_path.parent.mkdir(parents=True, exist_ok=True)
-        with hist_path.open("w") as out:
-            for point in equity_points:
-                out.write(
-                    json.dumps(
-                        {
-                            "ts": point["ts"],
-                            "equity": point["equity"],
-                            "cash": point["equity"],
-                            "open_positions": 0,
-                            "source": "backtest",
-                        }
-                    )
-                    + "\n"
-                )
+        _seed_equity_chart(cfg, equity_points)
 
     return payload
 
@@ -477,6 +568,7 @@ async def api_backtest_run(body: BacktestRequest):
             body.seed_chart,
             body.strategy,
             body.strategies,
+            body.compare,
         )
         return JSONResponse(payload)
     except Exception as exc:  # noqa: BLE001

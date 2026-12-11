@@ -307,11 +307,66 @@ async function runCycle() {
   }
 }
 
+function selectedSimMode() {
+  const picked = document.querySelector('input[name="sim-mode"]:checked');
+  return picked?.value === "compare" ? "compare" : "ensemble";
+}
+
+function setSimMode(mode) {
+  const value = mode === "compare" ? "compare" : "ensemble";
+  document.querySelectorAll('input[name="sim-mode"]').forEach((el) => {
+    el.checked = el.value === value;
+    el.closest("label")?.classList.toggle("on", el.checked);
+  });
+}
+
+function renderCompareTable(rows, winnerId) {
+  const wrap = document.getElementById("sim-compare-wrap");
+  const body = document.getElementById("sim-compare-body");
+  if (!wrap || !body) return;
+  if (!Array.isArray(rows) || !rows.length) {
+    wrap.hidden = true;
+    body.innerHTML = "";
+    return;
+  }
+  wrap.hidden = false;
+  body.innerHTML = rows
+    .map((row, i) => {
+      const m = row.metrics || {};
+      const ret = Number(m.total_return_pct || 0);
+      const cls = ret >= 0 ? "gain" : "loss";
+      const win = row.id === winnerId || i === 0 ? " winner" : "";
+      return `<tr class="${win.trim()}">
+        <td>${i + 1}</td>
+        <td>${row.label || row.id}</td>
+        <td class="${cls}">${pct(ret)}</td>
+        <td>${pct(m.cagr_pct || 0)}</td>
+        <td>${Number(m.max_drawdown_pct || 0).toFixed(2)}%</td>
+        <td>${Number(m.sharpe || 0).toFixed(2)}</td>
+        <td>${Math.round(m.trades || 0)}</td>
+        <td>${Number(m.win_rate_pct || 0).toFixed(1)}%</td>
+        <td>${money(m.ending_capital || 0)}</td>
+      </tr>`;
+    })
+    .join("");
+}
+
 function renderSimMetrics(payload) {
   const box = document.getElementById("sim-metrics");
   const status = document.getElementById("sim-status");
   const m = payload.metrics || {};
-  if (!Object.keys(m).length) {
+  const compareRows = Array.isArray(payload.comparisons) ? payload.comparisons : [];
+  const isCompare = payload.mode === "compare" || compareRows.length > 0;
+
+  if (isCompare) {
+    setSimMode("compare");
+    renderCompareTable(compareRows, payload.winner);
+  } else {
+    setSimMode("ensemble");
+    renderCompareTable([]);
+  }
+
+  if (!Object.keys(m).length && !compareRows.length) {
     box.hidden = true;
     return;
   }
@@ -319,8 +374,16 @@ function renderSimMetrics(payload) {
   const modes = Array.isArray(payload.strategies) && payload.strategies.length
     ? payload.strategies
     : [payload.strategy || "momentum"];
-  setStrategyChecks(modes);
-  const stratLabel = modes.length > 1 ? `ensemble (${modes.length} models)` : modes[0];
+  if (!isCompare) setStrategyChecks(modes);
+
+  let stratLabel;
+  if (isCompare) {
+    const winnerLabel =
+      compareRows.find((r) => r.id === payload.winner)?.label || payload.winner || "—";
+    stratLabel = `compare ${compareRows.length} strategies · winner ${winnerLabel}`;
+  } else {
+    stratLabel = modes.length > 1 ? `ensemble (${modes.length} models)` : modes[0];
+  }
   status.textContent = `${stratLabel} · ${payload.start || "—"} → ${payload.end || "—"} · ran ${
     payload.ran_at ? new Date(payload.ran_at).toLocaleString() : "earlier"
   }`;
@@ -328,11 +391,14 @@ function renderSimMetrics(payload) {
     ["Ending equity", money(m.ending_capital)],
     ["Total return", pct(m.total_return_pct)],
     ["CAGR", pct(m.cagr_pct)],
-    ["Max drawdown", `${Number(m.max_drawdown_pct).toFixed(2)}%`],
-    ["Sharpe", Number(m.sharpe).toFixed(2)],
+    ["Max drawdown", `${Number(m.max_drawdown_pct || 0).toFixed(2)}%`],
+    ["Sharpe", Number(m.sharpe || 0).toFixed(2)],
     ["Trades", String(Math.round(m.trades || 0))],
-    ["Win rate", `${Number(m.win_rate_pct).toFixed(1)}%`],
+    ["Win rate", `${Number(m.win_rate_pct || 0).toFixed(1)}%`],
   ];
+  if (isCompare) {
+    cards.unshift(["Winner", compareRows[0]?.label || payload.winner || "—"]);
+  }
   box.innerHTML = cards
     .map(
       ([label, value]) =>
@@ -347,8 +413,9 @@ function renderSimMetrics(payload) {
     });
     const values = payload.equity_curve.map((h) => h.equity);
     ensureChart(labels, values);
-    document.getElementById("cycle-meta").textContent =
-      "Showing historical simulation equity curve";
+    document.getElementById("cycle-meta").textContent = isCompare
+      ? "Showing winner strategy equity curve from compare-all simulation"
+      : "Showing historical simulation equity curve";
   }
 }
 
@@ -369,21 +436,34 @@ async function runSimulation(event) {
   const status = document.getElementById("sim-status");
   const start = document.getElementById("sim-start").value;
   const end = document.getElementById("sim-end").value;
-  const strategies = selectedStrategyIds();
+  const compare = selectedSimMode() === "compare";
+  let strategies = selectedStrategyIds();
+  if (compare && !strategies.length) {
+    document.querySelectorAll("#strategy-picks input").forEach((el) => {
+      el.checked = true;
+      el.closest("label")?.classList.add("on");
+    });
+    strategies = selectedStrategyIds();
+  }
   if (!strategies.length) {
     status.textContent = "Select at least one model";
     return;
   }
-  const label =
-    strategies.length > 1 ? `ensemble (${strategies.length} models)` : strategies[0];
+  const label = compare
+    ? `all ${strategies.length} strategies separately`
+    : strategies.length > 1
+      ? `ensemble (${strategies.length} models)`
+      : strategies[0];
   btn.disabled = true;
   btn.textContent = "Simulating…";
-  status.textContent = `Running ${label} on historical data — this can take 1–3 minutes…`;
+  status.textContent = compare
+    ? `Comparing ${strategies.length} strategies on the same history — this can take several minutes…`
+    : `Running ${label} on historical data — this can take 1–3 minutes…`;
   try {
     const res = await fetch("/api/backtest", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ start, end, strategies, seed_chart: true }),
+      body: JSON.stringify({ start, end, strategies, compare, seed_chart: true }),
     });
     const data = await res.json();
     if (!res.ok || !data.ok) {
@@ -412,6 +492,19 @@ document.getElementById("strat-clear")?.addEventListener("click", () => {
   document.querySelectorAll("#strategy-picks input").forEach((el) => {
     el.checked = false;
     el.closest("label")?.classList.remove("on");
+  });
+});
+document.querySelectorAll('input[name="sim-mode"]').forEach((el) => {
+  el.addEventListener("change", () => {
+    document.querySelectorAll('input[name="sim-mode"]').forEach((radio) => {
+      radio.closest("label")?.classList.toggle("on", radio.checked);
+    });
+    if (el.value === "compare" && el.checked) {
+      document.querySelectorAll("#strategy-picks input").forEach((box) => {
+        box.checked = true;
+        box.closest("label")?.classList.add("on");
+      });
+    }
   });
 });
 const metricsBtn = document.getElementById("refresh-metrics");

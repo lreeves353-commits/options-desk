@@ -362,6 +362,32 @@ td.empty {
   background: rgba(232, 246, 239, 0.9);
 }
 
+.sim-mode {
+  display: grid;
+  gap: 0.45rem;
+}
+
+.sim-mode label.mode-pick {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.55rem;
+  margin: 0;
+  padding: 0.6rem 0.75rem;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.88);
+  font-size: 0.85rem;
+  text-transform: none;
+  letter-spacing: 0;
+  color: var(--ink);
+  cursor: pointer;
+}
+
+.sim-mode label.mode-pick.on {
+  border-color: rgba(31, 111, 84, 0.45);
+  background: rgba(232, 246, 239, 0.9);
+}
+
 .sim-status {
   margin: 0 0 0.75rem;
   color: var(--muted);
@@ -377,6 +403,15 @@ td.empty {
 .sim-metrics .metric {
   box-shadow: none;
   padding: 0.85rem 0.95rem;
+}
+
+.compare-wrap {
+  margin-top: 0.85rem;
+}
+
+.compare-wrap tr.winner td {
+  font-weight: 600;
+  background: rgba(232, 246, 239, 0.7);
 }
 
 @media (max-width: 900px) {

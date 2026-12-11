@@ -14,7 +14,7 @@ Pick a mode in the dashboard dropdown. Every mode still uses defined-risk **call
 | Bear market | Below 200 MA + neg. momentum + rising IVR |
 | Momentum / MIDAS / Trend / Mean rev / Pairs / Vol / Quant mom | Prior directional modes |
 
-Check multiple models in the UI (**All** / multi-select) to run them together as an ensemble — strongest signal per ticker wins. Pricing uses Black–Scholes with a realized-vol IV proxy. The dashboard shows IV Rank, delta, theta, POP, expected move, 50/200 MAs, RSI, and fair-value edge.
+Check multiple models in the UI (**All** / multi-select) to run them together as an ensemble — strongest signal per ticker wins. Or pick **Compare all** to simulate every selected strategy separately on the same history and rank returns. Pricing uses Black–Scholes with a realized-vol IV proxy. The dashboard shows IV Rank, delta, theta, POP, expected move, 50/200 MAs, RSI, and fair-value edge.
 
 Risk ≤ 5% of equity per trade, ≤ 20% open risk. Exit at +50% / −50% of premium, or inside 7 DTE.
 

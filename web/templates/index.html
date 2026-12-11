@@ -53,13 +53,23 @@
       <form id="sim-form" class="sim-form">
         <div class="strategy-block">
           <div class="strategy-head">
-            <span>Models (run together)</span>
+            <span>Models</span>
             <div class="strategy-actions">
               <button type="button" id="strat-all" class="btn ghost">All</button>
               <button type="button" id="strat-clear" class="btn ghost">Clear</button>
             </div>
           </div>
           <div class="strategy-picks" id="strategy-picks" role="group" aria-label="Strategy models"></div>
+          <div class="sim-mode" role="radiogroup" aria-label="Simulation mode">
+            <label class="mode-pick on">
+              <input type="radio" name="sim-mode" value="ensemble" checked />
+              <span>Ensemble — merge selected models into one book</span>
+            </label>
+            <label class="mode-pick">
+              <input type="radio" name="sim-mode" value="compare" />
+              <span>Compare all — simulate each strategy separately at once</span>
+            </label>
+          </div>
         </div>
         <label>
           Start
@@ -73,6 +83,24 @@
       </form>
       <p id="sim-status" class="sim-status">Pick a date range, then run.</p>
       <div class="sim-metrics" id="sim-metrics" hidden></div>
+      <div class="table-wrap compare-wrap" id="sim-compare-wrap" hidden>
+        <table>
+          <thead>
+            <tr>
+              <th>Rank</th>
+              <th>Strategy</th>
+              <th>Return</th>
+              <th>CAGR</th>
+              <th>Max DD</th>
+              <th>Sharpe</th>
+              <th>Trades</th>
+              <th>Win%</th>
+              <th>Ending</th>
+            </tr>
+          </thead>
+          <tbody id="sim-compare-body"></tbody>
+        </table>
+      </div>
     </section>
 
     <section class="panel" aria-label="Options metrics desk">
