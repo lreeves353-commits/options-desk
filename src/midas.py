@@ -13,19 +13,23 @@ def midas_curve_from_anchor(close: pd.Series, volume: pd.Series, anchor_idx: int
     if anchor_idx < 0 or anchor_idx >= n:
         return pd.Series(out, index=close.index)
 
+    px = close.to_numpy(dtype=float, copy=False)
+    vol = volume.to_numpy(dtype=float, copy=False)
     cum_pv = 0.0
     cum_v = 0.0
+    last = np.nan
     for i in range(anchor_idx, n):
-        v = float(volume.iloc[i])
+        v = vol[i]
         if not np.isfinite(v) or v <= 0:
             v = 1.0
-        px = float(close.iloc[i])
-        if not np.isfinite(px) or px <= 0:
-            out[i] = out[i - 1] if i > anchor_idx else np.nan
+        p = px[i]
+        if not np.isfinite(p) or p <= 0:
+            out[i] = last
             continue
-        cum_pv += px * v
+        cum_pv += p * v
         cum_v += v
-        out[i] = cum_pv / cum_v if cum_v > 0 else np.nan
+        last = cum_pv / cum_v if cum_v > 0 else np.nan
+        out[i] = last
     return pd.Series(out, index=close.index)
 
 
@@ -56,7 +60,10 @@ def midas_support_bounce_score(
     touch_pct: float = 0.015,
 ) -> float | None:
     """Bullish: bounce off MIDAS support → call spreads."""
-    close = close.dropna()
+    if len(close) < max(lookback, 15):
+        return None
+    # Only need recent lookback window — full-history MIDAS rebuilds are O(n²).
+    close = close.iloc[-(lookback + 5) :].dropna()
     volume = volume.reindex(close.index).fillna(0.0)
     if len(close) < max(lookback, 15):
         return None
@@ -88,7 +95,9 @@ def midas_resistance_reject_score(
     touch_pct: float = 0.015,
 ) -> float | None:
     """Bearish: reject off MIDAS resistance → put spreads."""
-    close = close.dropna()
+    if len(close) < max(lookback, 15):
+        return None
+    close = close.iloc[-(lookback + 5) :].dropna()
     volume = volume.reindex(close.index).fillna(0.0)
     if len(close) < max(lookback, 15):
         return None

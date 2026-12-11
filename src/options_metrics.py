@@ -3,13 +3,103 @@
 from __future__ import annotations
 
 import math
-from typing import Any
+from contextlib import contextmanager
+from contextvars import ContextVar
+from typing import Any, Iterator
 
 import numpy as np
 import pandas as pd
 
 from .options_pricing import bs_delta, bs_price, bs_theta, expected_move, probability_otm
 from .signals import lookback_return, rsi, sma
+
+# Optional backtest-wide cache: {symbol -> {iv20: ndarray, ivr: ndarray}, index: {ts->i}}
+_IV_CACHE: ContextVar[dict[str, Any] | None] = ContextVar("iv_cache", default=None)
+
+
+def _rolling_std_ann(log_ret: np.ndarray, window: int) -> np.ndarray:
+    """Annualized rolling std of log returns; length len(log_ret), leading NaN."""
+    n = len(log_ret)
+    out = np.full(n, np.nan, dtype=float)
+    if n < window:
+        return out
+    c1 = np.cumsum(log_ret)
+    c2 = np.cumsum(log_ret * log_ret)
+    i0 = np.arange(window - 1, n)
+    start = i0 - (window - 1)
+    s1 = c1[i0] - np.where(start > 0, c1[start - 1], 0.0)
+    s2 = c2[i0] - np.where(start > 0, c2[start - 1], 0.0)
+    mean = s1 / window
+    var = np.maximum(s2 / window - mean * mean, 0.0)
+    out[i0] = np.sqrt(var) * math.sqrt(252)
+    return out
+
+
+def build_iv_cache(panel: pd.DataFrame, window: int = 20, lookback: int = 252) -> dict[str, Any]:
+    """Precompute IV proxy + IV rank for every symbol/date in a close panel."""
+    index_map = {ts: i for i, ts in enumerate(panel.index)}
+    by_sym: dict[str, dict[str, np.ndarray]] = {}
+    for sym in panel.columns:
+        vals = panel[sym].to_numpy(dtype=float, copy=False)
+        n = len(vals)
+        iv20 = np.full(n, np.nan, dtype=float)
+        ivr = np.full(n, np.nan, dtype=float)
+        if n < window + 1:
+            by_sym[str(sym)] = {"iv20": iv20, "ivr": ivr}
+            continue
+        px = np.where(np.isfinite(vals) & (vals > 0), vals, np.nan)
+        log_ret = np.diff(np.log(px))
+        if not np.all(np.isfinite(log_ret)):
+            # Rare gaps in aligned panels — fill with 0 for vol calc then mask.
+            mask = np.isfinite(log_ret)
+            filled = np.where(mask, log_ret, 0.0)
+            vol = _rolling_std_ann(filled, window)
+            # Invalidate windows that included a gap.
+            bad = np.convolve((~mask).astype(float), np.ones(window), mode="full")[: len(vol)]
+            vol[bad > 0] = np.nan
+        else:
+            vol = _rolling_std_ann(log_ret, window)
+        iv20[1:] = vol
+
+        # Rolling min/max via pandas (vectorized) for IV rank.
+        s = pd.Series(iv20)
+        roll = s.rolling(lookback, min_periods=30)
+        lo = roll.min()
+        hi = roll.max()
+        cur = s
+        with np.errstate(divide="ignore", invalid="ignore"):
+            rank = (cur - lo) / (hi - lo) * 100.0
+        rank = rank.where(hi > lo, 50.0).clip(0, 100)
+        ivr[:] = rank.to_numpy(dtype=float)
+        by_sym[str(sym)] = {"iv20": iv20, "ivr": ivr}
+    return {"index": index_map, "symbols": by_sym}
+
+
+@contextmanager
+def iv_cache_context(panel: pd.DataFrame) -> Iterator[dict[str, Any]]:
+    cache = build_iv_cache(panel)
+    token = _IV_CACHE.set(cache)
+    try:
+        yield cache
+    finally:
+        _IV_CACHE.reset(token)
+
+
+def _cache_lookup(closes: pd.Series, field: str) -> float | None:
+    cache = _IV_CACHE.get()
+    if not cache or not isinstance(closes, pd.Series) or closes.empty:
+        return None
+    sym = str(closes.name) if closes.name is not None else ""
+    pack = cache["symbols"].get(sym)
+    if not pack:
+        return None
+    ts = closes.index[-1]
+    i = cache["index"].get(ts)
+    if i is None:
+        return None
+    # Truncated panels share the same timestamps; index map is from full panel.
+    v = pack[field][i]
+    return float(v) if np.isfinite(v) else None
 
 
 def realized_vol_series(closes: pd.Series, window: int = 20) -> pd.Series:
@@ -20,13 +110,24 @@ def realized_vol_series(closes: pd.Series, window: int = 20) -> pd.Series:
 
 def current_iv_proxy(closes: pd.Series, window: int = 20) -> float | None:
     """Use recent realized vol as a synthetic IV proxy (no options tape)."""
-    hist = closes.dropna()
-    if len(hist) < window + 2:
+    if window == 20:
+        cached = _cache_lookup(closes, "iv20")
+        if cached is not None:
+            return cached
+    if isinstance(closes, pd.Series):
+        vals = closes.to_numpy(dtype=float, copy=False)
+    else:
+        vals = np.asarray(closes, dtype=float)
+    vals = vals[np.isfinite(vals)]
+    if len(vals) < window + 1:
         return None
-    series = realized_vol_series(hist, window).dropna()
-    if series.empty:
+    tail = vals[-(window + 1) :]
+    if np.any(tail <= 0):
         return None
-    v = float(series.iloc[-1])
+    rets = np.diff(np.log(tail))
+    if len(rets) < window:
+        return None
+    v = float(rets.std(ddof=0) * math.sqrt(252))
     return v if math.isfinite(v) and v > 0 else None
 
 
@@ -35,17 +136,34 @@ def iv_rank(closes: pd.Series, window: int = 20, lookback: int = 252) -> float |
     IV Rank ≈ percentile of current RV vs trailing lookback of RV.
     0–100 scale. High = rich premiums (favor selling).
     """
-    hist = closes.dropna()
-    need = window + lookback + 2
-    if len(hist) < need:
-        # Fall back to whatever history we have.
-        if len(hist) < window + 30:
-            return None
-    series = realized_vol_series(hist, window).dropna()
-    if len(series) < 30:
+    if window == 20 and lookback == 252:
+        cached = _cache_lookup(closes, "ivr")
+        if cached is not None:
+            return cached
+    if isinstance(closes, pd.Series):
+        vals = closes.to_numpy(dtype=float, copy=False)
+    else:
+        vals = np.asarray(closes, dtype=float)
+    vals = vals[np.isfinite(vals) & (vals > 0)]
+    if len(vals) < window + 30:
         return None
-    tail = series.iloc[-lookback:] if len(series) >= lookback else series
-    cur = float(tail.iloc[-1])
+
+    # Only need the last lookback rolling windows — avoid full-series pandas rolling.
+    need = window + lookback
+    if len(vals) > need + 1:
+        vals = vals[-(need + 1) :]
+
+    log_ret = np.diff(np.log(vals))
+    n = len(log_ret)
+    if n < window:
+        return None
+
+    vols = _rolling_std_ann(log_ret, window)
+    vols = vols[np.isfinite(vols)]
+    if len(vols) < 30:
+        return None
+    tail = vols[-lookback:] if len(vols) >= lookback else vols
+    cur = float(tail[-1])
     lo = float(tail.min())
     hi = float(tail.max())
     if not math.isfinite(cur) or hi <= lo:

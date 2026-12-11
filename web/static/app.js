@@ -457,8 +457,8 @@ async function runSimulation(event) {
   btn.disabled = true;
   btn.textContent = "Simulating…";
   status.textContent = compare
-    ? `Comparing ${strategies.length} strategies on the same history — this can take several minutes…`
-    : `Running ${label} on historical data — this can take 1–3 minutes…`;
+    ? `Comparing ${strategies.length} strategies on the same history…`
+    : `Running ${label} on historical data…`;
   try {
     const res = await fetch("/api/backtest", {
       method: "POST",

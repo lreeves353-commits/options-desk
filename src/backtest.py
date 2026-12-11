@@ -9,6 +9,7 @@ import numpy as np
 import pandas as pd
 
 from .market_data import aligned_close_panel, aligned_volume_panel, load_universe
+from .options_metrics import iv_cache_context
 from .strategy import (
     STRATEGY_CHOICES,
     MomentumBullCallSpread,
@@ -70,7 +71,7 @@ def _load_panels(
     return panel, volumes, pd.Timestamp(start)
 
 
-def _run_backtest_on_panel(
+def _run_backtest_on_panel_uncached(
     panel: pd.DataFrame,
     volumes: pd.DataFrame,
     trade_start: pd.Timestamp,
@@ -83,68 +84,85 @@ def _run_backtest_on_panel(
     equity_rows: list[tuple[pd.Timestamp, float, float, int]] = []
 
     dates = list(panel.index)
+    price = panel.to_numpy(dtype=float, copy=False)
+    col_of = {c: j for j, c in enumerate(panel.columns)}
+    reb = max(rebalance_every_n_days, 1)
+    max_pos = strategy_cfg.max_positions
+
     for i, ts in enumerate(dates):
         asof: date = ts.date()
         trading = ts >= trade_start
+        row = price[i]
+
+        def spot_of(sym: str) -> float:
+            return float(row[col_of[sym]])
 
         # Mark / exit open positions first (only once the sim window starts).
         if trading:
-            for pos in list(strat.open_positions):
-                spot = float(panel.loc[ts, pos.underlying])
-                closed = strat.maybe_exit(pos, spot, asof)
-                if closed:
-                    if getattr(pos, "structure", "debit") == "credit":
-                        cash -= pos.exit_credit * 100.0 * pos.contracts
-                    else:
-                        cash += pos.exit_credit * 100.0 * pos.contracts
+            opens = strat.open_positions
+            if opens:
+                for pos in list(opens):
+                    closed = strat.maybe_exit(pos, spot_of(pos.underlying), asof)
+                    if closed:
+                        if getattr(pos, "structure", "debit") == "credit":
+                            cash -= pos.exit_credit * 100.0 * pos.contracts
+                        else:
+                            cash += pos.exit_credit * 100.0 * pos.contracts
 
         # Open new positions on rebalance days inside the requested window.
-        if trading and i % max(rebalance_every_n_days, 1) == 0:
-            held = {p.underlying for p in strat.open_positions}
-            mtm = sum(
-                strat.position_mtm(p, float(panel.loc[ts, p.underlying]), asof)
-                for p in strat.open_positions
-            )
-            equity = cash + mtm
-
-            for signal in strat.generate_signals(panel, ts, held, volumes=volumes):
-                if len(strat.open_positions) >= strategy_cfg.max_positions:
-                    break
+        if trading and i % reb == 0:
+            opens = strat.open_positions
+            if len(opens) < max_pos:
+                held = {p.underlying for p in opens}
                 mtm = sum(
-                    strat.position_mtm(p, float(panel.loc[ts, p.underlying]), asof)
-                    for p in strat.open_positions
+                    strat.position_mtm(p, spot_of(p.underlying), asof) for p in opens
                 )
                 equity = cash + mtm
-                pos = strat.open_from_signal(signal, asof, equity)
-                if pos is None:
-                    continue
-                premium = pos.debit_paid * 100.0 * pos.contracts
-                if pos.structure == "credit":
-                    cash += premium
-                else:
-                    if premium > cash:
-                        pos.status = "cancelled"
+
+                # Pass history truncated through today — O(1) view, faster indicators.
+                hist_panel = panel.iloc[: i + 1]
+                hist_vol = volumes.iloc[: i + 1]
+                for signal in strat.generate_signals(
+                    hist_panel, ts, held, volumes=hist_vol
+                ):
+                    if len(strat.open_positions) >= max_pos:
+                        break
+                    opens = strat.open_positions
+                    mtm = sum(
+                        strat.position_mtm(p, spot_of(p.underlying), asof) for p in opens
+                    )
+                    equity = cash + mtm
+                    pos = strat.open_from_signal(signal, asof, equity)
+                    if pos is None:
                         continue
-                    cash -= premium
-                held.add(pos.underlying)
+                    premium = pos.debit_paid * 100.0 * pos.contracts
+                    if pos.structure == "credit":
+                        cash += premium
+                    else:
+                        if premium > cash:
+                            pos.status = "cancelled"
+                            continue
+                        cash -= premium
+                    held.add(pos.underlying)
 
         if not trading:
             continue
 
-        mtm = sum(
-            strat.position_mtm(p, float(panel.loc[ts, p.underlying]), asof)
-            for p in strat.open_positions
-        )
-        equity_rows.append((ts, cash + mtm, cash, len(strat.open_positions)))
+        opens = strat.open_positions
+        if opens:
+            mtm = sum(strat.position_mtm(p, spot_of(p.underlying), asof) for p in opens)
+        else:
+            mtm = 0.0
+        equity_rows.append((ts, cash + mtm, cash, len(opens)))
 
     if not equity_rows:
         raise ValueError("No trading days in the selected window after warm-up")
 
     # Force-close anything still open on last day.
-    last_ts = dates[-1]
-    last_day = last_ts.date()
+    last_day = dates[-1].date()
+    last_row = price[-1]
     for pos in list(strat.open_positions):
-        spot = float(panel.loc[last_ts, pos.underlying])
+        spot = float(last_row[col_of[pos.underlying]])
         mark = strat.mark_spread(pos, spot, last_day)
         pos.status = "closed"
         pos.closed_on = last_day
@@ -201,6 +219,35 @@ def _run_backtest_on_panel(
     )
 
 
+def _run_backtest_on_panel(
+    panel: pd.DataFrame,
+    volumes: pd.DataFrame,
+    trade_start: pd.Timestamp,
+    starting_capital: float,
+    strategy_cfg: StrategyConfig,
+    rebalance_every_n_days: int = 1,
+    use_iv_cache: bool = True,
+) -> BacktestResult:
+    if use_iv_cache:
+        with iv_cache_context(panel):
+            return _run_backtest_on_panel_uncached(
+                panel,
+                volumes,
+                trade_start,
+                starting_capital,
+                strategy_cfg,
+                rebalance_every_n_days=rebalance_every_n_days,
+            )
+    return _run_backtest_on_panel_uncached(
+        panel,
+        volumes,
+        trade_start,
+        starting_capital,
+        strategy_cfg,
+        rebalance_every_n_days=rebalance_every_n_days,
+    )
+
+
 def run_backtest(
     symbols: list[str],
     start: str,
@@ -244,31 +291,34 @@ def run_compare_backtests(
     panel, volumes, trade_start = _load_panels(symbols, start, end, warm_days)
 
     results: list[dict] = []
-    for mode in modes:
-        cfg = replace(base_cfg, name=mode, ensemble_modes=[])
-        result = _run_backtest_on_panel(
-            panel,
-            volumes,
-            trade_start,
-            starting_capital,
-            cfg,
-            rebalance_every_n_days=rebalance_every_n_days,
-        )
-        equity_points = [
-            {
-                "ts": ts.isoformat() if hasattr(ts, "isoformat") else str(ts),
-                "equity": round(float(eq), 2),
-            }
-            for ts, eq in result.equity_curve.items()
-        ]
-        results.append(
-            {
-                "id": mode,
-                "label": labels.get(mode, mode),
-                "metrics": result.metrics,
-                "equity_curve": equity_points,
-                "trades": int(result.metrics.get("trades", 0)),
-            }
-        )
+    # One IV cache for the whole compare basket (shared price history).
+    with iv_cache_context(panel):
+        for mode in modes:
+            cfg = replace(base_cfg, name=mode, ensemble_modes=[])
+            result = _run_backtest_on_panel(
+                panel,
+                volumes,
+                trade_start,
+                starting_capital,
+                cfg,
+                rebalance_every_n_days=rebalance_every_n_days,
+                use_iv_cache=False,  # already active
+            )
+            equity_points = [
+                {
+                    "ts": ts.isoformat() if hasattr(ts, "isoformat") else str(ts),
+                    "equity": round(float(eq), 2),
+                }
+                for ts, eq in result.equity_curve.items()
+            ]
+            results.append(
+                {
+                    "id": mode,
+                    "label": labels.get(mode, mode),
+                    "metrics": result.metrics,
+                    "equity_curve": equity_points,
+                    "trades": int(result.metrics.get("trades", 0)),
+                }
+            )
     results.sort(key=lambda r: float(r["metrics"].get("total_return_pct", -1e9)), reverse=True)
     return results

@@ -1,11 +1,15 @@
-"""Black-Scholes pricing helpers for synthetic option backtests."""
+"""Black-Scholes pricing helpers for synthetic option backtests.
+
+Uses math.erf / Acklam inv-norm instead of scipy for speed in tight loops.
+"""
 
 from __future__ import annotations
 
 import math
 from dataclasses import dataclass
 
-from scipy.stats import norm
+_SQRT2 = math.sqrt(2.0)
+_SQRT2PI = math.sqrt(2.0 * math.pi)
 
 
 @dataclass(frozen=True)
@@ -20,6 +24,78 @@ class OptionQuote:
     ask: float
     delta: float
     iv: float
+
+
+def _norm_cdf(x: float) -> float:
+    return 0.5 * (1.0 + math.erf(x / _SQRT2))
+
+
+def _norm_pdf(x: float) -> float:
+    return math.exp(-0.5 * x * x) / _SQRT2PI
+
+
+def _norm_ppf(p: float) -> float:
+    """Inverse standard normal (Acklam approximation)."""
+    if p <= 0.0:
+        return -math.inf
+    if p >= 1.0:
+        return math.inf
+    if p == 0.5:
+        return 0.0
+
+    a = (
+        -3.969683028665376e01,
+        2.209460984245205e02,
+        -2.759285104469687e02,
+        1.383577518672690e02,
+        -3.066479806614736e01,
+        2.506628277459239e00,
+    )
+    b = (
+        -5.447609879822406e01,
+        1.615858368580409e02,
+        -1.556989798598866e02,
+        6.680131188771972e01,
+        -1.328068155288572e01,
+    )
+    c = (
+        -7.784894002430293e-03,
+        -3.223964580411365e-01,
+        -2.400758277161838e00,
+        -2.549732539343734e00,
+        4.374664141464968e00,
+        2.938163982698783e00,
+    )
+    d = (
+        7.784695709041462e-03,
+        3.224671290700398e-01,
+        2.445134137142996e00,
+        3.754408661907416e00,
+    )
+
+    plow = 0.02425
+    phigh = 1.0 - plow
+
+    if p < plow:
+        q = math.sqrt(-2.0 * math.log(p))
+        return (
+            (((((c[0] * q + c[1]) * q + c[2]) * q + c[3]) * q + c[4]) * q + c[5])
+            / ((((d[0] * q + d[1]) * q + d[2]) * q + d[3]) * q + 1.0)
+        )
+    if p > phigh:
+        q = math.sqrt(-2.0 * math.log(1.0 - p))
+        return -(
+            (((((c[0] * q + c[1]) * q + c[2]) * q + c[3]) * q + c[4]) * q + c[5])
+            / ((((d[0] * q + d[1]) * q + d[2]) * q + d[3]) * q + 1.0)
+        )
+
+    q = p - 0.5
+    r = q * q
+    return (
+        (((((a[0] * r + a[1]) * r + a[2]) * r + a[3]) * r + a[4]) * r + a[5])
+        * q
+        / (((((b[0] * r + b[1]) * r + b[2]) * r + b[3]) * r + b[4]) * r + 1.0)
+    )
 
 
 def _d1_d2(spot: float, strike: float, t: float, r: float, sigma: float) -> tuple[float, float]:
@@ -47,8 +123,8 @@ def bs_price(
 
     d1, d2 = _d1_d2(spot, strike, t, r, sigma)
     if right == "C":
-        return float(spot * norm.cdf(d1) - strike * math.exp(-r * t) * norm.cdf(d2))
-    return float(strike * math.exp(-r * t) * norm.cdf(-d2) - spot * norm.cdf(-d1))
+        return float(spot * _norm_cdf(d1) - strike * math.exp(-r * t) * _norm_cdf(d2))
+    return float(strike * math.exp(-r * t) * _norm_cdf(-d2) - spot * _norm_cdf(-d1))
 
 
 def bs_delta(
@@ -67,8 +143,8 @@ def bs_delta(
 
     d1, _ = _d1_d2(spot, strike, t, r, sigma)
     if right == "C":
-        return float(norm.cdf(d1))
-    return float(norm.cdf(d1) - 1.0)
+        return float(_norm_cdf(d1))
+    return float(_norm_cdf(d1) - 1.0)
 
 
 def bs_theta(
@@ -84,12 +160,12 @@ def bs_theta(
     if t <= 0 or sigma <= 0 or spot <= 0 or strike <= 0:
         return 0.0
     d1, d2 = _d1_d2(spot, strike, t, r, sigma)
-    pdf = norm.pdf(d1)
+    pdf = _norm_pdf(d1)
     first = -(spot * sigma * pdf) / (2.0 * math.sqrt(t))
     if right == "C":
-        theta = first - r * strike * math.exp(-r * t) * norm.cdf(d2)
+        theta = first - r * strike * math.exp(-r * t) * _norm_cdf(d2)
     else:
-        theta = first + r * strike * math.exp(-r * t) * norm.cdf(-d2)
+        theta = first + r * strike * math.exp(-r * t) * _norm_cdf(-d2)
     return float(theta / 365.0)
 
 
@@ -116,8 +192,8 @@ def probability_otm(
         return 1.0 if spot > strike else 0.0
     _, d2 = _d1_d2(spot, strike, t, r, sigma)
     if right == "C":
-        return float(norm.cdf(-d2))  # P(S_T < K)
-    return float(norm.cdf(d2))  # P(S_T > K) for puts
+        return float(_norm_cdf(-d2))  # P(S_T < K)
+    return float(_norm_cdf(d2))  # P(S_T > K) for puts
 
 
 def strike_for_delta(
@@ -129,25 +205,27 @@ def strike_for_delta(
     right: str = "C",
     step: float = 1.0,
 ) -> float:
-    """Find nearest strike (rounded to step) whose delta is closest to target."""
+    """Analytical strike for target |delta|, rounded to step."""
     if spot <= 0:
         raise ValueError("spot must be positive")
 
-    # Search a wide band around spot.
-    lo = max(step, math.floor(spot * 0.7 / step) * step)
-    hi = math.ceil(spot * 1.3 / step) * step
-    best_k = round(spot / step) * step
-    best_err = float("inf")
+    step = max(float(step), 0.01)
+    t = max(dte, 0) / 365.0
+    target = min(max(abs(target_delta), 1e-4), 0.999)
+    if t <= 0 or sigma <= 0:
+        raw = spot
+    else:
+        if right == "C":
+            d1 = _norm_ppf(target)
+        else:
+            # Put delta = N(d1) - 1 = -target  ⇒  N(d1) = 1 - target
+            d1 = _norm_ppf(1.0 - target)
+        # d1 = (ln(S/K) + (r + 0.5 σ²)t) / (σ√t)
+        # K = S * exp(-d1 σ√t + (r + 0.5 σ²)t)
+        raw = spot * math.exp(-d1 * sigma * math.sqrt(t) + (r + 0.5 * sigma * sigma) * t)
 
-    k = lo
-    while k <= hi + 1e-9:
-        d = abs(bs_delta(spot, k, dte, r, sigma, right))
-        err = abs(d - abs(target_delta))
-        if err < best_err:
-            best_err = err
-            best_k = k
-        k += step
-    return float(best_k)
+    k = round(raw / step) * step
+    return float(max(k, step))
 
 
 def make_quote(

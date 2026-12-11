@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from datetime import date
 from typing import Any
 
@@ -211,7 +211,11 @@ class MomentumBullCallSpread:
 
     def _sigma_for(self, closes: pd.Series | None, asof: pd.Timestamp | None = None) -> float:
         if self.cfg.use_dynamic_iv and closes is not None:
-            hist = closes.loc[:asof].dropna() if asof is not None else closes.dropna()
+            # Prefer already-truncated history when callers pass a view.
+            if asof is not None and len(closes) and closes.index[-1] != asof:
+                hist = closes.loc[:asof]
+            else:
+                hist = closes
             iv = current_iv_proxy(hist, 20)
             if iv is not None:
                 return max(iv, 0.08)
@@ -508,14 +512,19 @@ class MomentumBullCallSpread:
     ) -> list[Signal]:
         """Run each model and keep the strongest signal per underlying."""
         best: dict[str, Signal] = {}
-        for mode in modes:
-            sub_cfg = replace(self.cfg, name=mode, ensemble_modes=[])
-            sub = MomentumBullCallSpread(sub_cfg)
-            for sig in sub.generate_signals(panel, asof, held, volumes):
-                sig.source = mode
-                prev = best.get(sig.underlying)
-                if prev is None or sig.momentum > prev.momentum:
-                    best[sig.underlying] = sig
+        prior_name, prior_modes = self.cfg.name, list(self.cfg.ensemble_modes)
+        try:
+            for mode in modes:
+                self.cfg.name = mode
+                self.cfg.ensemble_modes = []
+                for sig in self._generate_single(panel, asof, held, volumes, mode):
+                    sig.source = mode
+                    prev = best.get(sig.underlying)
+                    if prev is None or sig.momentum > prev.momentum:
+                        best[sig.underlying] = sig
+        finally:
+            self.cfg.name = prior_name
+            self.cfg.ensemble_modes = prior_modes
         out = list(best.values())
         out.sort(key=lambda s: s.momentum, reverse=True)
         return out

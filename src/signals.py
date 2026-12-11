@@ -15,26 +15,36 @@ SECTOR_GROUPS: dict[str, list[str]] = {
 
 
 def _hist(closes: pd.Series, asof: pd.Timestamp) -> pd.Series:
-    return closes.loc[:asof].dropna()
+    # Fast path: caller already truncated the panel through asof.
+    if len(closes) and closes.index[-1] <= asof:
+        return closes
+    return closes.loc[:asof]
 
 
 def sma(series: pd.Series, window: int) -> float | None:
     if len(series) < window:
         return None
-    v = float(series.iloc[-window:].mean())
+    vals = series.to_numpy(dtype=float, copy=False)[-window:]
+    if not np.all(np.isfinite(vals)):
+        return None
+    v = float(vals.mean())
     return v if math.isfinite(v) else None
 
 
 def rsi(series: pd.Series, period: int = 14) -> float | None:
     if len(series) < period + 1:
         return None
-    delta = series.diff().dropna()
+    # Only the last period+1 bars matter — avoid O(n) diff on full history.
+    tail = series.iloc[-(period + 1) :].to_numpy(dtype=float, copy=False)
+    if not np.all(np.isfinite(tail)):
+        return None
+    delta = np.diff(tail)
     if len(delta) < period:
         return None
-    gain = delta.clip(lower=0.0)
-    loss = (-delta).clip(lower=0.0)
-    avg_gain = float(gain.iloc[-period:].mean())
-    avg_loss = float(loss.iloc[-period:].mean())
+    gains = np.clip(delta, 0.0, None)
+    losses = np.clip(-delta, 0.0, None)
+    avg_gain = float(gains[-period:].mean())
+    avg_loss = float(losses[-period:].mean())
     if avg_loss <= 1e-12:
         return 100.0 if avg_gain > 0 else 50.0
     rs = avg_gain / avg_loss
@@ -46,7 +56,9 @@ def bollinger(
 ) -> tuple[float, float, float] | None:
     if len(series) < period:
         return None
-    window = series.iloc[-period:]
+    window = series.to_numpy(dtype=float, copy=False)[-period:]
+    if not np.all(np.isfinite(window)):
+        return None
     mid = float(window.mean())
     std = float(window.std(ddof=0))
     if not math.isfinite(mid) or not math.isfinite(std):
@@ -57,8 +69,11 @@ def bollinger(
 def realized_vol(series: pd.Series, window: int) -> float | None:
     if len(series) < window + 1:
         return None
-    rets = np.log(series.iloc[-(window + 1) :].astype(float)).diff().dropna()
-    if len(rets) < window:
+    vals = series.to_numpy(dtype=float, copy=False)[-(window + 1) :]
+    if vals.size < window + 1 or not np.all(np.isfinite(vals)) or np.any(vals <= 0):
+        return None
+    rets = np.diff(np.log(vals))
+    if rets.size < window:
         return None
     return float(rets.std(ddof=0) * math.sqrt(252))
 
@@ -66,8 +81,9 @@ def realized_vol(series: pd.Series, window: int) -> float | None:
 def lookback_return(series: pd.Series, lookback: int) -> float | None:
     if len(series) <= lookback:
         return None
-    past = float(series.iloc[-(lookback + 1)])
-    now = float(series.iloc[-1])
+    vals = series.to_numpy(dtype=float, copy=False)
+    past = float(vals[-(lookback + 1)])
+    now = float(vals[-1])
     if past <= 0 or not math.isfinite(past) or not math.isfinite(now):
         return None
     return now / past - 1.0
@@ -218,11 +234,15 @@ def pairs_signals(
 
 
 def _iv_context(closes: pd.Series, asof: pd.Timestamp) -> tuple[float | None, float | None, float | None]:
-    """Lazy import to avoid circular deps at module load."""
+    """Lazy import to avoid circular deps at module load.
+
+    Returns (iv20, None, iv_rank). The mid fair-IV slot is unused by callers
+    and skipped so we do not recompute a second realized-vol window.
+    """
     from .options_metrics import current_iv_proxy, iv_rank
 
     hist = _hist(closes, asof)
-    return current_iv_proxy(hist, 20), current_iv_proxy(hist, 60), iv_rank(hist, 20, 252)
+    return current_iv_proxy(hist, 20), None, iv_rank(hist, 20, 252)
 
 
 def iv_premium_signals(
