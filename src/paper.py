@@ -107,10 +107,20 @@ def run_paper_once(
     ts = panel.index[-1]
     asof = ts.date()
     actions: list[str] = []
+    allowed = set(panel.columns)
+
+    # Drop leftovers from a prior universe so marks/exits never touch missing names.
+    for pos in list(strat.open_positions):
+        if pos.underlying in allowed:
+            continue
+        pos.status = "closed"
+        pos.closed_on = asof
+        pos.exit_credit = pos.debit_paid
+        pos.pnl = 0.0
+        pos.exit_reason = "universe_change"
+        actions.append(f"DROP {pos.id} {pos.underlying} reason=universe_change")
 
     for pos in list(strat.open_positions):
-        if pos.underlying not in panel.columns:
-            continue
         spot = float(panel[pos.underlying].dropna().iloc[-1])
         if strat.maybe_exit(pos, spot, asof):
             if getattr(pos, "structure", "debit") == "credit":

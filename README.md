@@ -1,6 +1,6 @@
 # Paper options bot
 
-Defined-risk **call and put debit spreads** on liquid names, sized with fixed risk caps. Options in the backtest are **synthetic** (Black–Scholes on underlying history) so you can run without a paid options data feed.
+Defined-risk **call and put debit spreads** on a theme universe (banks, AI-power/nuclear, defense, copper, AI-infra semis), sized with fixed risk caps. Options in the backtest are **synthetic** (Black–Scholes on underlying history) so you can run without a paid options data feed.
 
 ## Strategy
 

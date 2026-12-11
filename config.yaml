@@ -2,17 +2,19 @@
 starting_capital: 10000
 risk_free_rate: 0.045
 
+# Theme book (Dec 2025): banks, AI-power/nuclear, defense, copper, AI infra semis.
+# Replaces crowded mega-cap tech that was producing weak model signals.
 universe:
-  - SPY
-  - QQQ
-  - IWM
-  - AAPL
-  - MSFT
-  - NVDA
-  - AMZN
-  - META
-  - GOOGL
-  - TSLA
+  - XLF   # financials / banks basket
+  - JPM   # large-cap bank leader
+  - XLU   # utilities / grid demand from data centers
+  - CEG   # nuclear + AI power generation
+  - VST   # independent power / AI electricity
+  - ITA   # aerospace & defense ETF
+  - LMT   # defense prime
+  - FCX   # copper / electrification
+  - CCJ   # uranium / nuclear fuel
+  - AVGO  # AI networking / infrastructure semis
 
 strategy:
   # UI dropdown overrides for simulations / paper.

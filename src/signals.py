@@ -9,8 +9,10 @@ import pandas as pd
 
 # Relative-value baskets for pairs trading (subset of config universe).
 SECTOR_GROUPS: dict[str, list[str]] = {
-    "mega_tech": ["AAPL", "MSFT", "NVDA", "AMZN", "META", "GOOGL", "TSLA"],
-    "index": ["SPY", "QQQ", "IWM"],
+    "financials": ["XLF", "JPM"],
+    "power": ["XLU", "CEG", "VST", "CCJ"],
+    "defense": ["ITA", "LMT"],
+    "ai_materials": ["AVGO", "FCX", "CCJ"],
 }
 
 
