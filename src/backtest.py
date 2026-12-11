@@ -165,6 +165,7 @@ def run_backtest(
                 "underlying": p.underlying,
                 "spread_type": p.spread_type,
                 "structure": getattr(p, "structure", "debit"),
+                "source": getattr(p, "source", ""),
                 "opened_on": p.opened_on,
                 "closed_on": p.closed_on,
                 "long_strike": p.long_call.strike,

@@ -64,7 +64,42 @@ function spreadTypeLabel(row) {
   const t = String(raw).toLowerCase();
   const side = t === "p" || t === "put" ? "Put" : "Call";
   const struct = String(row.structure || "debit").toLowerCase() === "credit" ? "Cr" : "Db";
-  return `${side} ${struct}`;
+  const src = row.source ? ` · ${row.source}` : "";
+  return `${side} ${struct}${src}`;
+}
+
+function selectedStrategyIds() {
+  return [...document.querySelectorAll("#strategy-picks input[type=checkbox]:checked")].map(
+    (el) => el.value
+  );
+}
+
+function setStrategyChecks(ids) {
+  const set = new Set(ids || []);
+  document.querySelectorAll("#strategy-picks input[type=checkbox]").forEach((el) => {
+    el.checked = set.has(el.value);
+    el.closest("label")?.classList.toggle("on", el.checked);
+  });
+}
+
+function renderStrategyPicks(choices, selected) {
+  const box = document.getElementById("strategy-picks");
+  if (!box || !Array.isArray(choices) || !choices.length) return;
+  const selectedSet = new Set(selected && selected.length ? selected : [choices[0].id]);
+  box.innerHTML = choices
+    .map((c) => {
+      const on = selectedSet.has(c.id);
+      return `<label class="pick${on ? " on" : ""}">
+        <input type="checkbox" value="${c.id}" ${on ? "checked" : ""} />
+        <span>${c.label}</span>
+      </label>`;
+    })
+    .join("");
+  box.querySelectorAll("input").forEach((el) => {
+    el.addEventListener("change", () => {
+      el.closest("label")?.classList.toggle("on", el.checked);
+    });
+  });
 }
 
 function renderOpen(rows) {
@@ -174,8 +209,13 @@ function renderClosed(rows) {
 function renderFacts(data) {
   const bot = data.bot;
   const bt = data.backtest_metrics || {};
+  const stratLabel =
+    Array.isArray(bot.strategies) && bot.strategies.length > 1
+      ? `ensemble (${bot.strategies.length})`
+      : bot.name || "momentum";
   const items = [
-    ["Strategy", bot.name || "momentum"],
+    ["Strategy", stratLabel],
+    ["Models", Array.isArray(bot.strategies) ? bot.strategies.join(", ") : "—"],
     ["Universe", (bot.universe || []).join(", ")],
     ["Poll", `${bot.poll_seconds}s`],
     ["Cycles", String(bot.cycles)],
@@ -239,19 +279,18 @@ async function refresh() {
   renderClosed(data.closed_positions || []);
   renderFacts(data);
 
-  const sel = document.getElementById("sim-strategy");
-  if (sel && Array.isArray(bot.strategy_choices) && bot.strategy_choices.length) {
-    const current = sel.value;
-    const ids = new Set(bot.strategy_choices.map((c) => c.id));
-    if ([...sel.options].some((o) => !ids.has(o.value)) || sel.options.length !== bot.strategy_choices.length) {
-      sel.innerHTML = bot.strategy_choices
-        .map((c) => `<option value="${c.id}">${c.label}</option>`)
-        .join("");
-      if (ids.has(current)) sel.value = current;
+  const picks = document.getElementById("strategy-picks");
+  if (picks && Array.isArray(bot.strategy_choices) && bot.strategy_choices.length) {
+    const needBuild =
+      picks.children.length !== bot.strategy_choices.length ||
+      [...picks.querySelectorAll("input")].some(
+        (el, i) => el.value !== bot.strategy_choices[i]?.id
+      );
+    if (needBuild) {
+      renderStrategyPicks(bot.strategy_choices, bot.strategies || [bot.name]);
+    } else if (Array.isArray(bot.strategies) && bot.strategies.length) {
+      setStrategyChecks(bot.strategies);
     }
-  }
-  if (sel && bot.name && [...sel.options].some((o) => o.value === bot.name)) {
-    sel.value = bot.name;
   }
 }
 
@@ -277,11 +316,12 @@ function renderSimMetrics(payload) {
     return;
   }
   box.hidden = false;
-  const strat = payload.strategy || "momentum";
-  if (document.getElementById("sim-strategy")) {
-    document.getElementById("sim-strategy").value = strat;
-  }
-  status.textContent = `${strat} · ${payload.start || "—"} → ${payload.end || "—"} · ran ${
+  const modes = Array.isArray(payload.strategies) && payload.strategies.length
+    ? payload.strategies
+    : [payload.strategy || "momentum"];
+  setStrategyChecks(modes);
+  const stratLabel = modes.length > 1 ? `ensemble (${modes.length} models)` : modes[0];
+  status.textContent = `${stratLabel} · ${payload.start || "—"} → ${payload.end || "—"} · ran ${
     payload.ran_at ? new Date(payload.ran_at).toLocaleString() : "earlier"
   }`;
   const cards = [
@@ -329,15 +369,21 @@ async function runSimulation(event) {
   const status = document.getElementById("sim-status");
   const start = document.getElementById("sim-start").value;
   const end = document.getElementById("sim-end").value;
-  const strategy = document.getElementById("sim-strategy").value;
+  const strategies = selectedStrategyIds();
+  if (!strategies.length) {
+    status.textContent = "Select at least one model";
+    return;
+  }
+  const label =
+    strategies.length > 1 ? `ensemble (${strategies.length} models)` : strategies[0];
   btn.disabled = true;
   btn.textContent = "Simulating…";
-  status.textContent = `Running ${strategy} on historical data — this can take 1–3 minutes…`;
+  status.textContent = `Running ${label} on historical data — this can take 1–3 minutes…`;
   try {
     const res = await fetch("/api/backtest", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ start, end, strategy, seed_chart: true }),
+      body: JSON.stringify({ start, end, strategies, seed_chart: true }),
     });
     const data = await res.json();
     if (!res.ok || !data.ok) {
@@ -356,6 +402,18 @@ async function runSimulation(event) {
 
 document.getElementById("run-cycle").addEventListener("click", runCycle);
 document.getElementById("sim-form").addEventListener("submit", runSimulation);
+document.getElementById("strat-all")?.addEventListener("click", () => {
+  document.querySelectorAll("#strategy-picks input").forEach((el) => {
+    el.checked = true;
+    el.closest("label")?.classList.add("on");
+  });
+});
+document.getElementById("strat-clear")?.addEventListener("click", () => {
+  document.querySelectorAll("#strategy-picks input").forEach((el) => {
+    el.checked = false;
+    el.closest("label")?.classList.remove("on");
+  });
+});
 const metricsBtn = document.getElementById("refresh-metrics");
 if (metricsBtn) metricsBtn.addEventListener("click", loadMetrics);
 refresh();

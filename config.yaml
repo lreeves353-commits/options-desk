@@ -17,8 +17,16 @@ universe:
 strategy:
   # UI dropdown overrides for simulations / paper.
   # Modes include model desk: iv_premium | probability | bear_market | quant_scan
+  # Set name: ensemble (or pick multiple in the UI) to run models together.
   # Debit + credit defined-risk spreads (Black–Scholes synthetic pricing).
-  name: quant_scan
+  name: ensemble
+  ensemble_modes:
+    - quant_scan
+    - iv_premium
+    - probability
+    - bear_market
+    - trend
+    - momentum
   lookback_days: 20
   momentum_threshold: 0.03          # |20d return| ≥ 3% → call if +, put if −
   midas_lookback: 60                # MIDAS swing anchor window

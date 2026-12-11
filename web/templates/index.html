@@ -51,22 +51,16 @@
         <p>Replay past prices with synthetic options</p>
       </div>
       <form id="sim-form" class="sim-form">
-        <label>
-          Strategy
-          <select id="sim-strategy" name="strategy">
-            <option value="quant_scan">Quant scan (trend + IV Rank)</option>
-            <option value="iv_premium">IV Rank premium selling</option>
-            <option value="probability">Probability / delta selling</option>
-            <option value="bear_market">Bear market model</option>
-            <option value="momentum">Momentum call + put spreads</option>
-            <option value="midas">MIDAS call + put spreads</option>
-            <option value="trend">Trend following (50/200 MA)</option>
-            <option value="mean_reversion">Mean reversion (RSI + Bollinger)</option>
-            <option value="pairs">Market neutral / pairs</option>
-            <option value="volatility">Volatility expansion</option>
-            <option value="quant_momentum">Quantitative momentum</option>
-          </select>
-        </label>
+        <div class="strategy-block">
+          <div class="strategy-head">
+            <span>Models (run together)</span>
+            <div class="strategy-actions">
+              <button type="button" id="strat-all" class="btn ghost">All</button>
+              <button type="button" id="strat-clear" class="btn ghost">Clear</button>
+            </div>
+          </div>
+          <div class="strategy-picks" id="strategy-picks" role="group" aria-label="Strategy models"></div>
+        </div>
         <label>
           Start
           <input type="date" id="sim-start" name="start" value="2023-01-01" required />

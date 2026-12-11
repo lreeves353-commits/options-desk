@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from datetime import date
 from typing import Any
 
@@ -37,8 +37,42 @@ STRATEGY_CHOICES = (
     ("quant_scan", "Quant scan (trend + IV Rank)"),
 )
 
+STRATEGY_IDS = frozenset(k for k, _ in STRATEGY_CHOICES)
+
+# Default basket when "run all models" / ensemble is selected.
+DEFAULT_ENSEMBLE: tuple[str, ...] = (
+    "quant_scan",
+    "iv_premium",
+    "probability",
+    "bear_market",
+    "trend",
+    "momentum",
+    "mean_reversion",
+    "volatility",
+    "quant_momentum",
+    "pairs",
+    "midas",
+)
+
 _MODEL_MODES = frozenset({"iv_premium", "probability", "bear_market", "quant_scan"})
 _CROSS_MODES = frozenset({"pairs", "quant_momentum"}) | _MODEL_MODES
+
+
+def normalize_modes(modes: list[str] | tuple[str, ...] | None) -> list[str]:
+    """Dedupe and keep only known strategy ids (order preserved)."""
+    if not modes:
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in modes:
+        name = str(raw).strip().lower()
+        if name == "ensemble":
+            continue
+        if name not in STRATEGY_IDS or name in seen:
+            continue
+        seen.add(name)
+        out.append(name)
+    return out
 
 
 @dataclass
@@ -63,6 +97,7 @@ class Position:
     max_risk: float
     spread_type: str = "call"  # call | put
     structure: str = "debit"  # debit | credit
+    source: str = ""  # originating model when running ensemble
     status: str = "open"
     closed_on: date | None = None
     exit_credit: float | None = None  # close proceeds (debit) or close cost (credit)
@@ -85,11 +120,14 @@ class Signal:
     width: float = 0.0
     pop: float | None = None
     iv_used: float | None = None
+    source: str = ""  # originating model id
 
 
 @dataclass
 class StrategyConfig:
     name: str = "momentum"
+    # When non-empty (or name == "ensemble"), run these models together.
+    ensemble_modes: list[str] = field(default_factory=list)
     lookback_days: int = 20
     momentum_threshold: float = 0.03
     midas_lookback: int = 60
@@ -125,8 +163,22 @@ class StrategyConfig:
     risk_free_rate: float = 0.045
     use_dynamic_iv: bool = True
 
+    def active_modes(self) -> list[str]:
+        modes = normalize_modes(self.ensemble_modes)
+        if modes:
+            return modes
+        name = (self.name or "momentum").lower()
+        if name == "ensemble":
+            return list(DEFAULT_ENSEMBLE)
+        if name in STRATEGY_IDS:
+            return [name]
+        return ["momentum"]
+
     def min_history_bars(self) -> int:
-        mode = (self.name or "momentum").lower()
+        modes = self.active_modes()
+        return max(self._min_bars_for(m) for m in modes)
+
+    def _min_bars_for(self, mode: str) -> int:
         if mode in {"trend", "bear_market", "quant_scan"}:
             return self.ma_slow + 5
         if mode == "mean_reversion":
@@ -361,7 +413,29 @@ class MomentumBullCallSpread:
         held: set[str],
         volumes: pd.DataFrame | None = None,
     ) -> list[Signal]:
-        mode = (self.cfg.name or "momentum").lower()
+        modes = self.cfg.active_modes()
+        if len(modes) > 1:
+            return self._generate_ensemble(panel, asof, held, volumes, modes)
+
+        mode = modes[0] if modes else "momentum"
+        # Isolate name for this pass without mutating shared config permanently.
+        prior_name, prior_modes = self.cfg.name, list(self.cfg.ensemble_modes)
+        self.cfg.name = mode
+        self.cfg.ensemble_modes = []
+        try:
+            return self._generate_single(panel, asof, held, volumes, mode)
+        finally:
+            self.cfg.name = prior_name
+            self.cfg.ensemble_modes = prior_modes
+
+    def _generate_single(
+        self,
+        panel: pd.DataFrame,
+        asof: pd.Timestamp,
+        held: set[str],
+        volumes: pd.DataFrame | None,
+        mode: str,
+    ) -> list[Signal]:
         signals: list[Signal] = []
 
         if mode in _CROSS_MODES:
@@ -399,6 +473,7 @@ class MomentumBullCallSpread:
                 sigma = self._sigma_for(panel[symbol], asof)
                 sig = self._build_spread(symbol, spot, spread_type, structure, score, sigma)
                 if sig is not None:
+                    sig.source = mode
                     signals.append(sig)
                     seen.add(symbol)
             signals.sort(key=lambda s: s.momentum, reverse=True)
@@ -416,11 +491,34 @@ class MomentumBullCallSpread:
             for spread_type, score in candidates:
                 sig = self._build_debit_spread(symbol, spot, spread_type, score, sigma)
                 if sig is not None:
+                    sig.source = mode
                     signals.append(sig)
                     break
 
         signals.sort(key=lambda s: s.momentum, reverse=True)
         return signals
+
+    def _generate_ensemble(
+        self,
+        panel: pd.DataFrame,
+        asof: pd.Timestamp,
+        held: set[str],
+        volumes: pd.DataFrame | None,
+        modes: list[str],
+    ) -> list[Signal]:
+        """Run each model and keep the strongest signal per underlying."""
+        best: dict[str, Signal] = {}
+        for mode in modes:
+            sub_cfg = replace(self.cfg, name=mode, ensemble_modes=[])
+            sub = MomentumBullCallSpread(sub_cfg)
+            for sig in sub.generate_signals(panel, asof, held, volumes):
+                sig.source = mode
+                prev = best.get(sig.underlying)
+                if prev is None or sig.momentum > prev.momentum:
+                    best[sig.underlying] = sig
+        out = list(best.values())
+        out.sort(key=lambda s: s.momentum, reverse=True)
+        return out
 
     def size_contracts(self, equity: float, risk_per_contract: float) -> int:
         if risk_per_contract <= 0:
@@ -468,6 +566,7 @@ class MomentumBullCallSpread:
             max_risk=risk_per * contracts,
             spread_type=signal.spread_type,
             structure=signal.structure,
+            source=signal.source or (self.cfg.active_modes()[0] if self.cfg.active_modes() else ""),
         )
         self.positions.append(pos)
         return pos

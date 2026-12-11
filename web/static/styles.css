@@ -302,6 +302,66 @@ td.empty {
   min-width: 12rem;
 }
 
+.strategy-block {
+  flex: 1 1 100%;
+  display: grid;
+  gap: 0.55rem;
+}
+
+.strategy-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.75rem;
+  font-size: 0.75rem;
+  text-transform: uppercase;
+  letter-spacing: 0.07em;
+  color: var(--muted);
+}
+
+.strategy-actions {
+  display: flex;
+  gap: 0.4rem;
+}
+
+.btn.ghost {
+  background: transparent;
+  color: var(--ink);
+  border-color: var(--line);
+  padding: 0.35rem 0.7rem;
+}
+
+.strategy-picks {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));
+  gap: 0.45rem 0.75rem;
+}
+
+.strategy-picks label.pick {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.5rem;
+  margin: 0;
+  padding: 0.55rem 0.65rem;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.88);
+  font-size: 0.82rem;
+  text-transform: none;
+  letter-spacing: 0;
+  color: var(--ink);
+  cursor: pointer;
+}
+
+.strategy-picks label.pick input {
+  margin-top: 0.15rem;
+}
+
+.strategy-picks label.pick.on {
+  border-color: rgba(31, 111, 84, 0.45);
+  background: rgba(232, 246, 239, 0.9);
+}
+
 .sim-status {
   margin: 0 0 0.75rem;
   color: var(--muted);

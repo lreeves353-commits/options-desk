@@ -35,10 +35,20 @@ def load_config(path: str) -> dict:
 
 
 def strategy_from_config(cfg: dict, override: str | None = None) -> StrategyConfig:
+    from src.strategy import DEFAULT_ENSEMBLE, STRATEGY_IDS, normalize_modes
+
     s = cfg["strategy"]
     name = (override or s.get("name") or "momentum").lower()
+    modes = normalize_modes(s.get("ensemble_modes") or [])
+    if name == "ensemble" and not modes:
+        modes = list(DEFAULT_ENSEMBLE)
+    if name in STRATEGY_IDS and not modes:
+        modes = [name]
+    if len(modes) > 1:
+        name = "ensemble"
     return StrategyConfig(
         name=name,
+        ensemble_modes=modes if len(modes) > 1 else [],
         lookback_days=s["lookback_days"],
         momentum_threshold=s["momentum_threshold"],
         midas_lookback=int(s.get("midas_lookback", 60)),

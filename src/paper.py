@@ -89,6 +89,7 @@ def run_paper_once(
                 max_risk=raw["max_risk"],
                 spread_type=spread_type,
                 structure=raw.get("structure", "debit"),
+                source=raw.get("source", ""),
                 status="open",
             )
         )
@@ -152,8 +153,9 @@ def run_paper_once(
             kind = (pos.spread_type or "call").upper()
             struct = (pos.structure or "debit").upper()
             label = "credit" if pos.structure == "credit" else "debit"
+            src = f" [{pos.source}]" if getattr(pos, "source", "") else ""
             actions.append(
-                f"OPEN {pos.id} {pos.underlying} {struct} {kind} "
+                f"OPEN {pos.id}{src} {pos.underlying} {struct} {kind} "
                 f"{pos.long_call.strike}/{pos.short_call.strike} "
                 f"x{pos.contracts} {label}={pos.debit_paid:.2f}"
             )
@@ -172,6 +174,7 @@ def run_paper_once(
                 "opened_on": pos.opened_on.isoformat(),
                 "spread_type": pos.spread_type,
                 "structure": getattr(pos, "structure", "debit"),
+                "source": getattr(pos, "source", ""),
                 "long_call": pos.long_call.__dict__,
                 "short_call": pos.short_call.__dict__,
                 "contracts": pos.contracts,
@@ -187,6 +190,7 @@ def run_paper_once(
             "underlying": p.underlying,
             "spread_type": p.spread_type,
             "structure": getattr(p, "structure", "debit"),
+            "source": getattr(p, "source", ""),
             "pnl": p.pnl,
             "exit_reason": p.exit_reason,
             "closed_on": p.closed_on.isoformat() if p.closed_on else None,

@@ -20,7 +20,13 @@ from src.backtest import run_backtest
 from src.history import load_equity_history, load_json, seed_from_backtest_csv
 from src.options_metrics import universe_dashboard
 from src.paper import latest_market, run_paper_once
-from src.strategy import STRATEGY_CHOICES, StrategyConfig
+from src.strategy import (
+    DEFAULT_ENSEMBLE,
+    STRATEGY_CHOICES,
+    STRATEGY_IDS,
+    StrategyConfig,
+    normalize_modes,
+)
 
 ROOT = Path(__file__).resolve().parent.parent
 CONFIG_PATH = ROOT / "config.yaml"
@@ -47,7 +53,11 @@ class BacktestRequest(BaseModel):
     end: str | None = Field(default=None, description="YYYY-MM-DD")
     strategy: str | None = Field(
         default=None,
-        description="strategy id from STRATEGY_CHOICES",
+        description="single strategy id (legacy)",
+    )
+    strategies: list[str] | None = Field(
+        default=None,
+        description="one or more strategy ids to run together",
     )
     seed_chart: bool = Field(
         default=True,
@@ -60,29 +70,71 @@ def load_config() -> dict:
         return yaml.safe_load(f)
 
 
-def selected_strategy_name(cfg: dict | None = None) -> str:
+def selected_strategies(cfg: dict | None = None) -> list[str]:
     cfg = cfg or load_config()
     saved = load_json(STRATEGY_FILE, default={}) or {}
-    name = saved.get("strategy") or cfg.get("strategy", {}).get("name") or "momentum"
+    modes = normalize_modes(saved.get("strategies") or [])
+    if modes:
+        return modes
+    cfg_modes = normalize_modes(cfg.get("strategy", {}).get("ensemble_modes") or [])
+    name = saved.get("strategy") or cfg.get("strategy", {}).get("name") or "quant_scan"
     name = str(name).lower()
-    if name not in {k for k, _ in STRATEGY_CHOICES}:
-        return "momentum"
-    return name
+    if name == "ensemble" or len(cfg_modes) > 1:
+        return cfg_modes or list(DEFAULT_ENSEMBLE)
+    if cfg_modes:
+        return cfg_modes
+    if name in STRATEGY_IDS:
+        return [name]
+    return ["quant_scan"]
+
+
+def selected_strategy_name(cfg: dict | None = None) -> str:
+    modes = selected_strategies(cfg)
+    if len(modes) > 1:
+        return "ensemble"
+    return modes[0] if modes else "quant_scan"
+
+
+def save_selected_strategies(modes: list[str]) -> None:
+    modes = normalize_modes(modes)
+    if not modes:
+        raise ValueError("Select at least one strategy")
+    STRATEGY_FILE.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "strategy": "ensemble" if len(modes) > 1 else modes[0],
+        "strategies": modes,
+    }
+    STRATEGY_FILE.write_text(json.dumps(payload, indent=2))
 
 
 def save_selected_strategy(name: str) -> None:
     name = str(name).lower()
-    if name not in {k for k, _ in STRATEGY_CHOICES}:
+    if name == "ensemble":
+        save_selected_strategies(list(DEFAULT_ENSEMBLE))
+        return
+    if name not in STRATEGY_IDS:
         raise ValueError(f"Unknown strategy: {name}")
-    STRATEGY_FILE.parent.mkdir(parents=True, exist_ok=True)
-    STRATEGY_FILE.write_text(json.dumps({"strategy": name}, indent=2))
+    save_selected_strategies([name])
 
 
-def strategy_from_config(cfg: dict, override: str | None = None) -> StrategyConfig:
+def strategy_from_config(
+    cfg: dict,
+    override: str | None = None,
+    overrides: list[str] | None = None,
+) -> StrategyConfig:
     s = cfg["strategy"]
-    name = (override or selected_strategy_name(cfg)).lower()
+    modes = normalize_modes(overrides or [])
+    if not modes and override:
+        if str(override).lower() == "ensemble":
+            modes = normalize_modes(s.get("ensemble_modes") or list(DEFAULT_ENSEMBLE))
+        else:
+            modes = normalize_modes([override])
+    if not modes:
+        modes = selected_strategies(cfg)
+    name = "ensemble" if len(modes) > 1 else modes[0]
     return StrategyConfig(
         name=name,
+        ensemble_modes=modes if len(modes) > 1 else [],
         lookback_days=s["lookback_days"],
         momentum_threshold=s["momentum_threshold"],
         midas_lookback=int(s.get("midas_lookback", 60)),
@@ -248,6 +300,7 @@ async def api_status():
         {
             "bot": {
                 "name": selected_strategy_name(cfg),
+                "strategies": selected_strategies(cfg),
                 "strategy_choices": [{"id": k, "label": v} for k, v in STRATEGY_CHOICES],
                 "universe": cfg["universe"],
                 "poll_seconds": paper.get("poll_seconds", 3600),
@@ -318,14 +371,21 @@ def _run_backtest_job(
     end: str | None,
     seed_chart: bool,
     strategy: str | None = None,
+    strategies: list[str] | None = None,
 ) -> dict[str, Any]:
     cfg = load_config()
     bt_cfg = cfg.get("backtest", {})
     start_s = start or bt_cfg.get("start", "2023-01-01")
     end_s = end or bt_cfg.get("end", "2025-12-01")
-    if strategy:
-        save_selected_strategy(strategy)
-    strat_cfg = strategy_from_config(cfg, override=strategy)
+    modes = normalize_modes(strategies or [])
+    if not modes and strategy:
+        if str(strategy).lower() == "ensemble":
+            modes = list(DEFAULT_ENSEMBLE)
+        else:
+            modes = normalize_modes([strategy])
+    if modes:
+        save_selected_strategies(modes)
+    strat_cfg = strategy_from_config(cfg, overrides=modes or None, override=strategy)
     result = run_backtest(
         symbols=cfg["universe"],
         start=start_s,
@@ -359,6 +419,7 @@ def _run_backtest_job(
         "start": start_s,
         "end": end_s,
         "strategy": strat_cfg.name,
+        "strategies": strat_cfg.active_modes(),
         "metrics": result.metrics,
         "equity_curve": equity_points,
         "trades": trades,
@@ -415,6 +476,7 @@ async def api_backtest_run(body: BacktestRequest):
             body.end,
             body.seed_chart,
             body.strategy,
+            body.strategies,
         )
         return JSONResponse(payload)
     except Exception as exc:  # noqa: BLE001
