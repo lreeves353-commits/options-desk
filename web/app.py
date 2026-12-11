@@ -299,8 +299,9 @@ def day_config_from_config(
         momentum_threshold=float(s.get("momentum_threshold", 0.015)),
         midas_lookback=int(s.get("midas_lookback", 20)),
         midas_touch_pct=float(s.get("midas_touch_pct", opt.get("midas_touch_pct", 0.015))),
-        ma_fast=int(s.get("ma_fast", 10)),
-        ma_slow=int(s.get("ma_slow", 30)),
+        ma_fast=int(s.get("ma_fast", 9)),
+        ma_mid=int(s.get("ma_mid", 20)),
+        ma_slow=int(s.get("ma_slow", 50)),
         rsi_period=int(s.get("rsi_period", 5)),
         rsi_oversold=float(s.get("rsi_oversold", 30)),
         rsi_overbought=float(s.get("rsi_overbought", 70)),
@@ -314,11 +315,17 @@ def day_config_from_config(
         quant_lookback=int(s.get("quant_lookback", 10)),
         quant_top_frac=float(s.get("quant_top_frac", 0.3)),
         breakout_lookback=int(s.get("breakout_lookback", 10)),
-        max_positions=int(s.get("max_positions", opt.get("max_positions", 4))),
-        risk_per_trade_pct=float(s.get("risk_per_trade_pct", 0.05)),
-        max_portfolio_risk_pct=float(s.get("max_portfolio_risk_pct", 0.25)),
+        vwap_lookback=int(s.get("vwap_lookback", 20)),
+        vwap_touch_pct=float(s.get("vwap_touch_pct", 0.008)),
+        orb_volume_mult=float(s.get("orb_volume_mult", 1.2)),
+        flow_volume_mult=float(s.get("flow_volume_mult", 1.5)),
+        flow_range_frac=float(s.get("flow_range_frac", 0.2)),
+        max_positions=int(s.get("max_positions", 3)),
+        risk_per_trade_pct=float(s.get("risk_per_trade_pct", 0.01)),
+        max_portfolio_risk_pct=float(s.get("max_portfolio_risk_pct", 0.03)),
         take_profit_pct=float(s.get("take_profit_pct", 0.02)),
-        stop_loss_pct=float(s.get("stop_loss_pct", 0.015)),
+        stop_loss_pct=float(s.get("stop_loss_pct", 0.01)),
+        daily_loss_limit_pct=float(s.get("daily_loss_limit_pct", 0.03)),
         max_hold_days=int(s.get("max_hold_days", 1)),
         slippage_pct=float(s.get("slippage_pct", 0.001)),
     )
@@ -575,7 +582,7 @@ async def api_cycle():
 def _fetch_universe_metrics() -> list[dict[str, Any]]:
     cfg = load_config()
     strat = strategy_from_config(cfg)
-    panel, _ = latest_market(selected_universe(cfg), max(strat.min_history_bars(), 280))
+    panel, *_ = latest_market(selected_universe(cfg), max(strat.min_history_bars(), 280))
     if panel.empty:
         return []
     return universe_dashboard(

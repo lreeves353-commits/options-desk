@@ -14,7 +14,12 @@ from .day_trading import (
     DayTrader,
     normalize_day_modes,
 )
-from .market_data import aligned_close_panel, aligned_volume_panel, load_universe
+from .market_data import (
+    aligned_close_panel,
+    aligned_field_panel,
+    aligned_volume_panel,
+    load_universe,
+)
 from .options_metrics import iv_cache_context
 from .strategy import (
     STRATEGY_CHOICES,
@@ -67,14 +72,17 @@ def _load_panels(
     start: str,
     end: str,
     warm_days: int,
-) -> tuple[pd.DataFrame, pd.DataFrame, pd.Timestamp]:
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.Timestamp, pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     fetch_start = (pd.Timestamp(start) - pd.Timedelta(days=warm_days)).strftime("%Y-%m-%d")
     histories = load_universe(symbols, fetch_start, end)
     panel = aligned_close_panel(histories)
     volumes = aligned_volume_panel(histories).reindex(panel.index).fillna(0.0)
+    opens = aligned_field_panel(histories, "Open").reindex(panel.index)
+    highs = aligned_field_panel(histories, "High").reindex(panel.index)
+    lows = aligned_field_panel(histories, "Low").reindex(panel.index)
     if panel.empty:
         raise ValueError("No overlapping price history for universe")
-    return panel, volumes, pd.Timestamp(start)
+    return panel, volumes, pd.Timestamp(start), opens, highs, lows
 
 
 def _run_backtest_on_panel_uncached(
@@ -264,7 +272,7 @@ def run_backtest(
 ) -> BacktestResult:
     # Fetch extra history so long lookbacks (e.g. 200-day MA) are warm at `start`.
     warm_days = max(strategy_cfg.min_history_bars() * 2, 420)
-    panel, volumes, trade_start = _load_panels(symbols, start, end, warm_days)
+    panel, volumes, trade_start, _, _, _ = _load_panels(symbols, start, end, warm_days)
     return _run_backtest_on_panel(
         panel,
         volumes,
@@ -294,7 +302,7 @@ def run_compare_backtests(
         replace(base_cfg, name=m, ensemble_modes=[]).min_history_bars() * 2 for m in modes
     )
     warm_days = max(warm_days, 420)
-    panel, volumes, trade_start = _load_panels(symbols, start, end, warm_days)
+    panel, volumes, trade_start, _, _, _ = _load_panels(symbols, start, end, warm_days)
 
     results: list[dict] = []
     # One IV cache for the whole compare basket (shared price history).
@@ -337,6 +345,9 @@ def _run_day_backtest_on_panel(
     starting_capital: float,
     day_cfg: DayConfig,
     rebalance_every_n_days: int = 1,
+    opens: pd.DataFrame | None = None,
+    highs: pd.DataFrame | None = None,
+    lows: pd.DataFrame | None = None,
 ) -> BacktestResult:
     trader = DayTrader(day_cfg)
     cash = starting_capital
@@ -357,9 +368,9 @@ def _run_day_backtest_on_panel(
             return float(row[col_of[sym]])
 
         if trading:
-            opens = trader.open_positions
-            if opens:
-                for pos in list(opens):
+            open_pos = trader.open_positions
+            if open_pos:
+                for pos in list(open_pos):
                     if trader.maybe_exit(pos, spot_of(pos.underlying), asof):
                         proceeds = float(pos.exit_price or 0.0) * pos.shares
                         if pos.side == "long":
@@ -368,42 +379,56 @@ def _run_day_backtest_on_panel(
                             cash -= proceeds
 
         if trading and i % reb == 0:
-            opens = trader.open_positions
-            if len(opens) < max_pos:
-                held = {p.underlying for p in opens}
-                mtm = sum(trader.position_mtm(p, spot_of(p.underlying)) for p in opens)
+            open_pos = trader.open_positions
+            if len(open_pos) < max_pos:
+                held = {p.underlying for p in open_pos}
+                mtm = sum(trader.position_mtm(p, spot_of(p.underlying)) for p in open_pos)
                 equity = cash + mtm
-                hist_panel = panel.iloc[: i + 1]
-                hist_vol = volumes.iloc[: i + 1]
-                for signal in trader.generate_signals(
-                    hist_panel, ts, held, volumes=hist_vol
-                ):
-                    if len(trader.open_positions) >= max_pos:
-                        break
-                    opens = trader.open_positions
-                    mtm = sum(trader.position_mtm(p, spot_of(p.underlying)) for p in opens)
-                    equity = cash + mtm
-                    pos = trader.open_from_signal(signal, asof, equity)
-                    if pos is None:
-                        continue
-                    notional = pos.entry_price * pos.shares
-                    if pos.side == "long":
-                        if notional > cash:
-                            pos.status = "cancelled"
+                if not trader.hit_daily_loss_limit(equity, asof):
+                    hist_panel = panel.iloc[: i + 1]
+                    hist_vol = volumes.iloc[: i + 1]
+                    hist_open = opens.iloc[: i + 1] if opens is not None else None
+                    hist_high = highs.iloc[: i + 1] if highs is not None else None
+                    hist_low = lows.iloc[: i + 1] if lows is not None else None
+                    for signal in trader.generate_signals(
+                        hist_panel,
+                        ts,
+                        held,
+                        volumes=hist_vol,
+                        opens=hist_open,
+                        highs=hist_high,
+                        lows=hist_low,
+                    ):
+                        if len(trader.open_positions) >= max_pos:
+                            break
+                        open_pos = trader.open_positions
+                        mtm = sum(
+                            trader.position_mtm(p, spot_of(p.underlying)) for p in open_pos
+                        )
+                        equity = cash + mtm
+                        pos = trader.open_from_signal(signal, asof, equity)
+                        if pos is None:
                             continue
-                        cash -= notional
-                    else:
-                        cash += notional
-                    held.add(pos.underlying)
+                        notional = pos.entry_price * pos.shares
+                        if pos.side == "long":
+                            if notional > cash:
+                                pos.status = "cancelled"
+                                continue
+                            cash -= notional
+                        else:
+                            cash += notional
+                        held.add(pos.underlying)
 
         if not trading:
             continue
 
-        opens = trader.open_positions
+        open_pos = trader.open_positions
         mtm = (
-            sum(trader.position_mtm(p, spot_of(p.underlying)) for p in opens) if opens else 0.0
+            sum(trader.position_mtm(p, spot_of(p.underlying)) for p in open_pos)
+            if open_pos
+            else 0.0
         )
-        equity_rows.append((ts, cash + mtm, cash, len(opens)))
+        equity_rows.append((ts, cash + mtm, cash, len(open_pos)))
 
     if not equity_rows:
         raise ValueError("No trading days in the selected window after warm-up")
@@ -475,7 +500,9 @@ def run_day_backtest(
     rebalance_every_n_days: int = 1,
 ) -> BacktestResult:
     warm_days = max(day_cfg.min_history_bars() * 2, 120)
-    panel, volumes, trade_start = _load_panels(symbols, start, end, warm_days)
+    panel, volumes, trade_start, opens, highs, lows = _load_panels(
+        symbols, start, end, warm_days
+    )
     return _run_day_backtest_on_panel(
         panel,
         volumes,
@@ -483,6 +510,9 @@ def run_day_backtest(
         starting_capital,
         day_cfg,
         rebalance_every_n_days=rebalance_every_n_days,
+        opens=opens,
+        highs=highs,
+        lows=lows,
     )
 
 
@@ -504,7 +534,9 @@ def run_compare_day_backtests(
         replace(base_cfg, name=m, ensemble_modes=[]).min_history_bars() * 2 for m in modes
     )
     warm_days = max(warm_days, 120)
-    panel, volumes, trade_start = _load_panels(symbols, start, end, warm_days)
+    panel, volumes, trade_start, opens, highs, lows = _load_panels(
+        symbols, start, end, warm_days
+    )
 
     results: list[dict] = []
     for mode in modes:
@@ -516,6 +548,9 @@ def run_compare_day_backtests(
             starting_capital,
             cfg,
             rebalance_every_n_days=rebalance_every_n_days,
+            opens=opens,
+            highs=highs,
+            lows=lows,
         )
         equity_points = [
             {

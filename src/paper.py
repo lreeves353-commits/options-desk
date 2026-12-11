@@ -26,7 +26,9 @@ def _save_state(path: Path, state: dict) -> None:
     path.write_text(json.dumps(state, indent=2, default=str))
 
 
-def latest_market(symbols: list[str], lookback_days: int = 60) -> tuple[pd.DataFrame, pd.DataFrame]:
+def latest_market(
+    symbols: list[str], lookback_days: int = 60
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     # Calendar days ≈ trading days × 1.5 so IV-rank warm-ups have enough bars.
     period_days = max(int(lookback_days * 1.6) + 20, lookback_days + 10)
     data = yf.download(
@@ -39,20 +41,32 @@ def latest_market(symbols: list[str], lookback_days: int = 60) -> tuple[pd.DataF
     if isinstance(data.columns, pd.MultiIndex):
         closes = data["Close"].copy()
         volumes = data["Volume"].copy()
+        opens = data["Open"].copy()
+        highs = data["High"].copy()
+        lows = data["Low"].copy()
     else:
         closes = data[["Close"]].copy()
         closes.columns = symbols[:1]
         volumes = data[["Volume"]].copy()
         volumes.columns = symbols[:1]
-    closes.index = pd.to_datetime(closes.index).tz_localize(None)
-    volumes.index = pd.to_datetime(volumes.index).tz_localize(None)
+        opens = data[["Open"]].copy()
+        opens.columns = symbols[:1]
+        highs = data[["High"]].copy()
+        highs.columns = symbols[:1]
+        lows = data[["Low"]].copy()
+        lows.columns = symbols[:1]
+    for frame in (closes, volumes, opens, highs, lows):
+        frame.index = pd.to_datetime(frame.index).tz_localize(None)
     closes = closes.dropna(how="all")
     volumes = volumes.reindex(closes.index).fillna(0.0)
-    return closes, volumes
+    opens = opens.reindex(closes.index)
+    highs = highs.reindex(closes.index)
+    lows = lows.reindex(closes.index)
+    return closes, volumes, opens, highs, lows
 
 
 def latest_closes(symbols: list[str], lookback_days: int = 60) -> pd.DataFrame:
-    closes, _ = latest_market(symbols, lookback_days)
+    closes, *_ = latest_market(symbols, lookback_days)
     return closes
 
 
@@ -101,7 +115,7 @@ def run_paper_once(
         strategy_cfg.midas_lookback,
         strategy_cfg.ma_slow,
     ) + 5
-    panel, volumes = latest_market(symbols, lookback)
+    panel, volumes, _, _, _ = latest_market(symbols, lookback)
     if panel.empty:
         raise RuntimeError("Could not fetch market data for paper trading")
 
@@ -273,7 +287,7 @@ def run_day_paper_once(
         )
 
     lookback = day_cfg.min_history_bars() + 5
-    panel, volumes = latest_market(symbols, lookback)
+    panel, volumes, opens, highs, lows = latest_market(symbols, lookback)
     if panel.empty:
         raise RuntimeError("Could not fetch market data for day paper trading")
 
@@ -314,10 +328,19 @@ def run_day_paper_once(
 
     hist_panel = panel.dropna(how="any")
     hist_vol = volumes.reindex(hist_panel.index).fillna(0.0)
+    hist_open = opens.reindex(hist_panel.index)
+    hist_high = highs.reindex(hist_panel.index)
+    hist_low = lows.reindex(hist_panel.index)
     min_bars = day_cfg.min_history_bars()
-    if len(hist_panel) > min_bars:
+    if len(hist_panel) > min_bars and not trader.hit_daily_loss_limit(equity, asof):
         for signal in trader.generate_signals(
-            hist_panel, hist_panel.index[-1], held, volumes=hist_vol
+            hist_panel,
+            hist_panel.index[-1],
+            held,
+            volumes=hist_vol,
+            opens=hist_open,
+            highs=hist_high,
+            lows=hist_low,
         ):
             if len(trader.open_positions) >= day_cfg.max_positions:
                 break

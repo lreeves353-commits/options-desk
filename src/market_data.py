@@ -41,6 +41,13 @@ def aligned_close_panel(histories: dict[str, pd.DataFrame]) -> pd.DataFrame:
     return panel
 
 
+def aligned_field_panel(histories: dict[str, pd.DataFrame], field: str) -> pd.DataFrame:
+    series = {sym: df[field] for sym, df in histories.items() if field in df.columns}
+    panel = pd.DataFrame(series)
+    panel.index = pd.to_datetime(panel.index)
+    return panel
+
+
 def aligned_volume_panel(histories: dict[str, pd.DataFrame]) -> pd.DataFrame:
     volumes = {sym: df["Volume"] for sym, df in histories.items()}
     panel = pd.DataFrame(volumes)

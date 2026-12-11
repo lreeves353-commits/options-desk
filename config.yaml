@@ -68,17 +68,19 @@ strategy:
 day_trading:
   name: ensemble
   ensemble_modes:
+    - day_vwap
+    - day_orb
     - day_momentum
-    - day_mean_reversion
     - day_trend
-    - day_breakout
-    - day_volatility
+    - day_mean_reversion
+    - day_order_flow
   lookback_days: 5
   momentum_threshold: 0.015
   midas_lookback: 20
   midas_touch_pct: 0.015
-  ma_fast: 10
-  ma_slow: 30
+  ma_fast: 9
+  ma_mid: 20
+  ma_slow: 50
   rsi_period: 5
   rsi_oversold: 30
   rsi_overbought: 70
@@ -92,11 +94,18 @@ day_trading:
   quant_lookback: 10
   quant_top_frac: 0.3
   breakout_lookback: 10
-  max_positions: 4
-  risk_per_trade_pct: 0.05
-  max_portfolio_risk_pct: 0.25
+  vwap_lookback: 20
+  vwap_touch_pct: 0.008
+  orb_volume_mult: 1.2
+  flow_volume_mult: 1.5
+  flow_range_frac: 0.2
+  max_positions: 3
+  # Risk management: 1% per trade, 1:2 R:R, 3% daily loss circuit breaker
+  risk_per_trade_pct: 0.01
+  max_portfolio_risk_pct: 0.03
   take_profit_pct: 0.02
-  stop_loss_pct: 0.015
+  stop_loss_pct: 0.01
+  daily_loss_limit_pct: 0.03
   max_hold_days: 1
   slippage_pct: 0.001
 
