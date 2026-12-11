@@ -26,9 +26,11 @@ def _save_state(path: Path, state: dict) -> None:
 
 
 def latest_market(symbols: list[str], lookback_days: int = 60) -> tuple[pd.DataFrame, pd.DataFrame]:
+    # Calendar days ≈ trading days × 1.5 so IV-rank warm-ups have enough bars.
+    period_days = max(int(lookback_days * 1.6) + 20, lookback_days + 10)
     data = yf.download(
         symbols,
-        period=f"{lookback_days + 10}d",
+        period=f"{period_days}d",
         auto_adjust=True,
         progress=False,
         threads=False,
@@ -86,6 +88,7 @@ def run_paper_once(
                 debit_paid=raw["debit_paid"],
                 max_risk=raw["max_risk"],
                 spread_type=spread_type,
+                structure=raw.get("structure", "debit"),
                 status="open",
             )
         )
@@ -109,7 +112,10 @@ def run_paper_once(
             continue
         spot = float(panel[pos.underlying].dropna().iloc[-1])
         if strat.maybe_exit(pos, spot, asof):
-            cash += pos.exit_credit * 100.0 * pos.contracts
+            if getattr(pos, "structure", "debit") == "credit":
+                cash -= pos.exit_credit * 100.0 * pos.contracts
+            else:
+                cash += pos.exit_credit * 100.0 * pos.contracts
             actions.append(
                 f"CLOSE {pos.id} {pos.underlying} pnl={pos.pnl:.2f} reason={pos.exit_reason}"
             )
@@ -118,7 +124,7 @@ def run_paper_once(
     mtm = 0.0
     for pos in strat.open_positions:
         spot = float(panel[pos.underlying].dropna().iloc[-1])
-        mtm += strat.mark_spread(pos, spot, asof) * 100.0 * pos.contracts
+        mtm += strat.position_mtm(pos, spot, asof)
     equity = cash + mtm
 
     # Build a mini panel for signal generation (need history).
@@ -134,32 +140,38 @@ def run_paper_once(
             pos = strat.open_from_signal(signal, asof, equity)
             if pos is None:
                 continue
-            cost = pos.debit_paid * 100.0 * pos.contracts
-            if cost > cash:
-                pos.status = "cancelled"
-                continue
-            cash -= cost
+            premium = pos.debit_paid * 100.0 * pos.contracts
+            if pos.structure == "credit":
+                cash += premium
+            else:
+                if premium > cash:
+                    pos.status = "cancelled"
+                    continue
+                cash -= premium
             held.add(pos.underlying)
             kind = (pos.spread_type or "call").upper()
+            struct = (pos.structure or "debit").upper()
+            label = "credit" if pos.structure == "credit" else "debit"
             actions.append(
-                f"OPEN {pos.id} {pos.underlying} {kind} "
+                f"OPEN {pos.id} {pos.underlying} {struct} {kind} "
                 f"{pos.long_call.strike}/{pos.short_call.strike} "
-                f"x{pos.contracts} debit={pos.debit_paid:.2f}"
+                f"x{pos.contracts} {label}={pos.debit_paid:.2f}"
             )
-            equity = cash  # conservative until next mark
+            equity = cash
 
     mtm = 0.0
     open_dump = []
     for pos in strat.open_positions:
         spot = float(panel[pos.underlying].dropna().iloc[-1])
         mark = strat.mark_spread(pos, spot, asof)
-        mtm += mark * 100.0 * pos.contracts
+        mtm += strat.position_mtm(pos, spot, asof)
         open_dump.append(
             {
                 "id": pos.id,
                 "underlying": pos.underlying,
                 "opened_on": pos.opened_on.isoformat(),
                 "spread_type": pos.spread_type,
+                "structure": getattr(pos, "structure", "debit"),
                 "long_call": pos.long_call.__dict__,
                 "short_call": pos.short_call.__dict__,
                 "contracts": pos.contracts,
@@ -174,6 +186,7 @@ def run_paper_once(
             "id": p.id,
             "underlying": p.underlying,
             "spread_type": p.spread_type,
+            "structure": getattr(p, "structure", "debit"),
             "pnl": p.pnl,
             "exit_reason": p.exit_reason,
             "closed_on": p.closed_on.isoformat() if p.closed_on else None,

@@ -62,8 +62,9 @@ function spreadTypeLabel(row) {
     row.long_call?.right ||
     (row.long_call?.right === "P" ? "put" : "call");
   const t = String(raw).toLowerCase();
-  if (t === "p" || t === "put") return "Put";
-  return "Call";
+  const side = t === "p" || t === "put" ? "Put" : "Call";
+  const struct = String(row.structure || "debit").toLowerCase() === "credit" ? "Cr" : "Db";
+  return `${side} ${struct}`;
 }
 
 function renderOpen(rows) {
@@ -87,6 +88,65 @@ function renderOpen(rows) {
       </tr>`;
     })
     .join("");
+}
+
+function renderMetrics(rows) {
+  const body = document.getElementById("metrics-body");
+  const status = document.getElementById("metrics-status");
+  if (!body) return;
+  if (!rows.length) {
+    body.innerHTML = `<tr><td colspan="12" class="empty">No metrics yet</td></tr>`;
+    return;
+  }
+  body.innerHTML = rows
+    .map((r) => {
+      const ivr = r.iv_rank == null ? "—" : Number(r.iv_rank).toFixed(0);
+      const edgeCls = r.overpriced ? "loss" : "gain";
+      return `<tr>
+        <td>${r.symbol}</td>
+        <td>${ivr}</td>
+        <td>${r.iv != null ? Number(r.iv).toFixed(1) : "—"}</td>
+        <td>${r.delta != null ? Number(r.delta).toFixed(2) : "—"}</td>
+        <td>${r.theta != null ? Number(r.theta).toFixed(3) : "—"}</td>
+        <td>${r.pop_pct != null ? Number(r.pop_pct).toFixed(0) : "—"}</td>
+        <td>${r.expected_move != null ? money(r.expected_move) : "—"}</td>
+        <td>${r.ma50 != null ? Number(r.ma50).toFixed(1) : "—"}</td>
+        <td>${r.ma200 != null ? Number(r.ma200).toFixed(1) : "—"}</td>
+        <td>${r.rsi != null ? Number(r.rsi).toFixed(0) : "—"}</td>
+        <td class="${edgeCls}">${r.edge_pct != null ? Number(r.edge_pct).toFixed(1) : "—"}</td>
+        <td>${r.trend || "—"}</td>
+      </tr>`;
+    })
+    .join("");
+  if (status) {
+    status.textContent = `${rows.length} names · IV Rank / Δ / Θ / POP / expected move / MAs / RSI · Edge% = market vs fair BS`;
+  }
+}
+
+async function loadMetrics() {
+  const btn = document.getElementById("refresh-metrics");
+  const status = document.getElementById("metrics-status");
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "Scanning…";
+  }
+  if (status) status.textContent = "Fetching realized-vol IV proxy and Greeks…";
+  try {
+    const res = await fetch("/api/metrics");
+    const data = await res.json();
+    if (!res.ok || !data.ok) {
+      if (status) status.textContent = data.error || "Metrics scan failed";
+      return;
+    }
+    renderMetrics(data.rows || []);
+  } catch (err) {
+    if (status) status.textContent = String(err);
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = "Refresh scan";
+    }
+  }
 }
 
 function renderClosed(rows) {
@@ -296,6 +356,9 @@ async function runSimulation(event) {
 
 document.getElementById("run-cycle").addEventListener("click", runCycle);
 document.getElementById("sim-form").addEventListener("submit", runSimulation);
+const metricsBtn = document.getElementById("refresh-metrics");
+if (metricsBtn) metricsBtn.addEventListener("click", loadMetrics);
 refresh();
 loadLastSim();
+loadMetrics();
 setInterval(refresh, 15000);

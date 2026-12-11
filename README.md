@@ -8,15 +8,15 @@ Pick a mode in the dashboard dropdown. Every mode still uses defined-risk **call
 
 | Mode | Idea |
 |------|------|
-| Momentum | ±20-day return threshold |
-| MIDAS | Support bounce / resistance reject |
-| Trend | 50/200 moving-average stack |
-| Mean reversion | RSI + Bollinger extremes |
-| Pairs | Relative winner call / loser put in-sector |
-| Volatility | Realized-vol expansion + direction |
-| Quant momentum | Rank universe; long strongest / short weakest |
+| Quant scan | Above 200 + low IVR → call debit; below 200 + high IVR → put debit / call credit |
+| IV Rank premium | IVR > 50 → sell defined-risk credit spreads |
+| Probability | ~0.20Δ short credits (≈70–85% POP) |
+| Bear market | Below 200 MA + neg. momentum + rising IVR |
+| Momentum / MIDAS / Trend / Mean rev / Pairs / Vol / Quant mom | Prior directional modes |
 
-Risk ≤ 5% of equity per trade, ≤ 20% open debit risk. Exit at +50% / −50% of debit paid, or inside 7 DTE.
+Pricing uses Black–Scholes with a realized-vol IV proxy. The dashboard shows IV Rank, delta, theta, POP, expected move, 50/200 MAs, RSI, and fair-value edge.
+
+Risk ≤ 5% of equity per trade, ≤ 20% open risk. Exit at +50% / −50% of premium, or inside 7 DTE.
 
 This is an educational paper system, not a path to 100× returns.
 

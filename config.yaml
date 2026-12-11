@@ -16,9 +16,9 @@ universe:
 
 strategy:
   # UI dropdown overrides for simulations / paper.
-  # Modes: momentum | midas | trend | mean_reversion | pairs | volatility | quant_momentum
-  # All modes trade defined-risk call and/or put debit spreads.
-  name: momentum
+  # Modes include model desk: iv_premium | probability | bear_market | quant_scan
+  # Debit + credit defined-risk spreads (Black–Scholes synthetic pricing).
+  name: quant_scan
   lookback_days: 20
   momentum_threshold: 0.03          # |20d return| ≥ 3% → call if +, put if −
   midas_lookback: 60                # MIDAS swing anchor window
@@ -37,16 +37,20 @@ strategy:
   vol_ratio_threshold: 1.4          # short/long RV ratio to fire
   quant_lookback: 60                # rank window for quant momentum
   quant_top_frac: 0.3               # top/bottom fraction to trade
-  dte_target: 30                     # days to expiration target
-  long_delta: 0.55                   # buy ~ATM/slightly ITM leg
-  short_delta: 0.30                  # sell OTM leg (cap risk)
+  iv_rank_min: 50                   # premium-selling IV Rank threshold
+  sell_delta: 0.20                  # short leg for credit / probability trades
+  wing_delta: 0.10                  # long wing for defined-risk credit spreads
+  dte_target: 45                     # 30–60 DTE sweet spot (premium selling)
+  long_delta: 0.55                   # buy ~ATM/slightly ITM leg (debits)
+  short_delta: 0.30                  # sell OTM leg (debit spreads)
   max_positions: 4
-  risk_per_trade_pct: 0.05           # max 5% of equity per spread debit
-  max_portfolio_risk_pct: 0.20       # max 20% of equity in open debit
-  take_profit_pct: 0.50              # close at +50% of debit paid
-  stop_loss_pct: 0.50                # close at -50% of debit paid
+  risk_per_trade_pct: 0.05           # max 5% of equity per spread risk
+  max_portfolio_risk_pct: 0.20       # max 20% of equity in open risk
+  take_profit_pct: 0.50              # close at +50% of debit/credit
+  stop_loss_pct: 0.50                # close at -50% of debit/credit
   min_dte_to_hold: 7                 # force exit inside 7 DTE
-  iv_annual: 0.28                    # baseline IV when estimating option prices
+  iv_annual: 0.28                    # fallback IV if dynamic RV unavailable
+  use_dynamic_iv: true               # price with realized-vol IV proxy
   bid_ask_spread_pct: 0.04           # synthetic slippage vs mid
 
 backtest:

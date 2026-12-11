@@ -18,7 +18,8 @@ from pydantic import BaseModel, Field
 
 from src.backtest import run_backtest
 from src.history import load_equity_history, load_json, seed_from_backtest_csv
-from src.paper import run_paper_once
+from src.options_metrics import universe_dashboard
+from src.paper import latest_market, run_paper_once
 from src.strategy import STRATEGY_CHOICES, StrategyConfig
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -46,7 +47,7 @@ class BacktestRequest(BaseModel):
     end: str | None = Field(default=None, description="YYYY-MM-DD")
     strategy: str | None = Field(
         default=None,
-        description="momentum | midas | trend | mean_reversion | pairs | volatility | quant_momentum",
+        description="strategy id from STRATEGY_CHOICES",
     )
     seed_chart: bool = Field(
         default=True,
@@ -100,6 +101,9 @@ def strategy_from_config(cfg: dict, override: str | None = None) -> StrategyConf
         vol_ratio_threshold=float(s.get("vol_ratio_threshold", 1.4)),
         quant_lookback=int(s.get("quant_lookback", 60)),
         quant_top_frac=float(s.get("quant_top_frac", 0.3)),
+        iv_rank_min=float(s.get("iv_rank_min", 50)),
+        sell_delta=float(s.get("sell_delta", 0.20)),
+        wing_delta=float(s.get("wing_delta", 0.10)),
         dte_target=s["dte_target"],
         long_delta=s["long_delta"],
         short_delta=s["short_delta"],
@@ -110,6 +114,7 @@ def strategy_from_config(cfg: dict, override: str | None = None) -> StrategyConf
         stop_loss_pct=s["stop_loss_pct"],
         min_dte_to_hold=s["min_dte_to_hold"],
         iv_annual=s["iv_annual"],
+        use_dynamic_iv=bool(s.get("use_dynamic_iv", True)),
         bid_ask_spread_pct=s["bid_ask_spread_pct"],
         risk_free_rate=cfg.get("risk_free_rate", 0.045),
     )
@@ -282,6 +287,30 @@ async def api_cycle():
         return JSONResponse({"ok": True, "snapshot": snap})
     except Exception as exc:  # noqa: BLE001
         return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+
+
+def _fetch_universe_metrics() -> list[dict[str, Any]]:
+    cfg = load_config()
+    strat = strategy_from_config(cfg)
+    panel, _ = latest_market(cfg["universe"], max(strat.min_history_bars(), 280))
+    if panel.empty:
+        return []
+    return universe_dashboard(
+        panel,
+        panel.index[-1],
+        dte=strat.dte_target,
+        r=strat.risk_free_rate,
+    )
+
+
+@app.get("/api/metrics")
+async def api_metrics():
+    """Options desk scan: IV Rank, delta, theta, POP, expected move, MAs, RSI."""
+    try:
+        rows = await asyncio.to_thread(_fetch_universe_metrics)
+        return JSONResponse({"ok": True, "rows": rows, "asof": datetime.now(timezone.utc).isoformat()})
+    except Exception as exc:  # noqa: BLE001
+        return JSONResponse({"ok": False, "error": str(exc), "rows": []}, status_code=500)
 
 
 def _run_backtest_job(

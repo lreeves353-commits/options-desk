@@ -54,6 +54,10 @@
         <label>
           Strategy
           <select id="sim-strategy" name="strategy">
+            <option value="quant_scan">Quant scan (trend + IV Rank)</option>
+            <option value="iv_premium">IV Rank premium selling</option>
+            <option value="probability">Probability / delta selling</option>
+            <option value="bear_market">Bear market model</option>
             <option value="momentum">Momentum call + put spreads</option>
             <option value="midas">MIDAS call + put spreads</option>
             <option value="trend">Trend following (50/200 MA)</option>
@@ -75,6 +79,37 @@
       </form>
       <p id="sim-status" class="sim-status">Pick a date range, then run.</p>
       <div class="sim-metrics" id="sim-metrics" hidden></div>
+    </section>
+
+    <section class="panel" aria-label="Options metrics desk">
+      <div class="panel-head">
+        <h2>Options metrics</h2>
+        <button type="button" id="refresh-metrics" class="btn">Refresh scan</button>
+      </div>
+      <p class="sim-status" id="metrics-status">IV Rank · Delta · Theta · POP · Expected move · 50/200 MA · RSI</p>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Ticker</th>
+              <th>IV Rank</th>
+              <th>IV%</th>
+              <th>Δ</th>
+              <th>Θ</th>
+              <th>POP%</th>
+              <th>Exp move</th>
+              <th>MA50</th>
+              <th>MA200</th>
+              <th>RSI</th>
+              <th>Edge%</th>
+              <th>Trend</th>
+            </tr>
+          </thead>
+          <tbody id="metrics-body">
+            <tr><td colspan="12" class="empty">Loading scan…</td></tr>
+          </tbody>
+        </table>
+      </div>
     </section>
 
     <section class="chart-panel" aria-label="Equity curve">

@@ -84,46 +84,48 @@ def run_backtest(
                 spot = float(panel.loc[ts, pos.underlying])
                 closed = strat.maybe_exit(pos, spot, asof)
                 if closed:
-                    # Receive close credit (can be negative if worthless / underwater).
-                    cash += pos.exit_credit * 100.0 * pos.contracts
+                    if getattr(pos, "structure", "debit") == "credit":
+                        cash -= pos.exit_credit * 100.0 * pos.contracts
+                    else:
+                        cash += pos.exit_credit * 100.0 * pos.contracts
 
         # Open new positions on rebalance days inside the requested window.
         if trading and i % max(rebalance_every_n_days, 1) == 0:
             held = {p.underlying for p in strat.open_positions}
-            # Equity for sizing = cash + MTM of open spreads.
-            mtm = 0.0
-            for pos in strat.open_positions:
-                spot = float(panel.loc[ts, pos.underlying])
-                mtm += strat.mark_spread(pos, spot, asof) * 100.0 * pos.contracts
+            mtm = sum(
+                strat.position_mtm(p, float(panel.loc[ts, p.underlying]), asof)
+                for p in strat.open_positions
+            )
             equity = cash + mtm
 
             for signal in strat.generate_signals(panel, ts, held, volumes=volumes):
                 if len(strat.open_positions) >= strategy_cfg.max_positions:
                     break
-                # Refresh equity after each potential fill.
                 mtm = sum(
-                    strat.mark_spread(p, float(panel.loc[ts, p.underlying]), asof) * 100.0 * p.contracts
+                    strat.position_mtm(p, float(panel.loc[ts, p.underlying]), asof)
                     for p in strat.open_positions
                 )
                 equity = cash + mtm
                 pos = strat.open_from_signal(signal, asof, equity)
                 if pos is None:
                     continue
-                cost = pos.debit_paid * 100.0 * pos.contracts
-                if cost > cash:
-                    # Roll back oversized open.
-                    pos.status = "cancelled"
-                    continue
-                cash -= cost
+                premium = pos.debit_paid * 100.0 * pos.contracts
+                if pos.structure == "credit":
+                    cash += premium
+                else:
+                    if premium > cash:
+                        pos.status = "cancelled"
+                        continue
+                    cash -= premium
                 held.add(pos.underlying)
 
         if not trading:
             continue
 
-        mtm = 0.0
-        for pos in strat.open_positions:
-            spot = float(panel.loc[ts, pos.underlying])
-            mtm += strat.mark_spread(pos, spot, asof) * 100.0 * pos.contracts
+        mtm = sum(
+            strat.position_mtm(p, float(panel.loc[ts, p.underlying]), asof)
+            for p in strat.open_positions
+        )
         equity_rows.append((ts, cash + mtm, cash, len(strat.open_positions)))
 
     if not equity_rows:
@@ -134,13 +136,17 @@ def run_backtest(
     last_day = last_ts.date()
     for pos in list(strat.open_positions):
         spot = float(panel.loc[last_ts, pos.underlying])
-        credit = strat.mark_spread(pos, spot, last_day)
+        mark = strat.mark_spread(pos, spot, last_day)
         pos.status = "closed"
         pos.closed_on = last_day
-        pos.exit_credit = credit
-        pos.pnl = (credit - pos.debit_paid) * 100.0 * pos.contracts
+        pos.exit_credit = mark
+        if getattr(pos, "structure", "debit") == "credit":
+            pos.pnl = (pos.debit_paid - mark) * 100.0 * pos.contracts
+            cash -= mark * 100.0 * pos.contracts
+        else:
+            pos.pnl = (mark - pos.debit_paid) * 100.0 * pos.contracts
+            cash += mark * 100.0 * pos.contracts
         pos.exit_reason = "backtest_end"
-        cash += credit * 100.0 * pos.contracts
 
     equity_curve = pd.Series(
         {ts: eq for ts, eq, _, _ in equity_rows},
@@ -158,6 +164,7 @@ def run_backtest(
                 "id": p.id,
                 "underlying": p.underlying,
                 "spread_type": p.spread_type,
+                "structure": getattr(p, "structure", "debit"),
                 "opened_on": p.opened_on,
                 "closed_on": p.closed_on,
                 "long_strike": p.long_call.strike,

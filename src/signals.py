@@ -215,3 +215,147 @@ def pairs_signals(
         used.add(best_sym)
         used.add(worst_sym)
     return out
+
+
+def _iv_context(closes: pd.Series, asof: pd.Timestamp) -> tuple[float | None, float | None, float | None]:
+    """Lazy import to avoid circular deps at module load."""
+    from .options_metrics import current_iv_proxy, iv_rank
+
+    hist = _hist(closes, asof)
+    return current_iv_proxy(hist, 20), current_iv_proxy(hist, 60), iv_rank(hist, 20, 252)
+
+
+def iv_premium_signals(
+    panel: pd.DataFrame,
+    asof: pd.Timestamp,
+    held: set[str],
+    ivr_min: float = 50.0,
+) -> list[tuple[str, str, str, float]]:
+    """
+    IV Rank > 50 → sell premium (credit spreads).
+    Above 50 MA → put credit (bullish); below → call credit (bearish).
+    Returns (symbol, spread_type, structure, score).
+    """
+    out: list[tuple[str, str, str, float]] = []
+    for symbol in panel.columns:
+        if symbol in held:
+            continue
+        hist = _hist(panel[symbol], asof)
+        iv, _fair, rank = _iv_context(panel[symbol], asof)
+        if iv is None or rank is None or rank < ivr_min:
+            continue
+        ma50 = sma(hist, 50)
+        px = float(hist.iloc[-1])
+        if ma50 is None:
+            continue
+        score = (rank - ivr_min) / 50.0 + iv
+        if px >= ma50:
+            out.append((symbol, "put", "credit", score))
+        else:
+            out.append((symbol, "call", "credit", score))
+    return out
+
+
+def probability_signals(
+    panel: pd.DataFrame,
+    asof: pd.Timestamp,
+    held: set[str],
+    ivr_min: float = 30.0,
+) -> list[tuple[str, str, str, float]]:
+    """
+    Probability / delta selling: short ~0.20Δ credit spreads when IV isn't crushed.
+    Bias put credit in uptrends, call credit in downtrends.
+    """
+    out: list[tuple[str, str, str, float]] = []
+    for symbol in panel.columns:
+        if symbol in held:
+            continue
+        hist = _hist(panel[symbol], asof)
+        iv, _fair, rank = _iv_context(panel[symbol], asof)
+        if iv is None or (rank is not None and rank < ivr_min):
+            continue
+        ma50 = sma(hist, 50)
+        px = float(hist.iloc[-1])
+        if ma50 is None:
+            continue
+        score = (rank or 40.0) / 100.0 + iv
+        if px >= ma50:
+            out.append((symbol, "put", "credit", score))
+        else:
+            out.append((symbol, "call", "credit", score))
+    return out
+
+
+def bear_market_signals(
+    panel: pd.DataFrame,
+    asof: pd.Timestamp,
+    held: set[str],
+    lookback: int = 20,
+) -> list[tuple[str, str, str, float]]:
+    """
+    Below 200 MA + negative momentum + rising IV rank.
+    Prefer call credit when IV rich; else bear put debit.
+    """
+    out: list[tuple[str, str, str, float]] = []
+    for symbol in panel.columns:
+        if symbol in held:
+            continue
+        hist = _hist(panel[symbol], asof)
+        ma200 = sma(hist, 200)
+        mom = lookback_return(hist, lookback)
+        iv, _fair, rank = _iv_context(panel[symbol], asof)
+        if ma200 is None or mom is None or iv is None or rank is None:
+            continue
+        px = float(hist.iloc[-1])
+        if px >= ma200 or mom >= 0:
+            continue
+        # Rising IV proxy: short RV above fair / high IVR
+        rising = rank >= 40.0
+        if not rising:
+            continue
+        score = abs(mom) + rank / 100.0
+        if rank >= 50.0:
+            out.append((symbol, "call", "credit", score))
+        else:
+            out.append((symbol, "put", "debit", score))
+    return out
+
+
+def quant_scan_signals(
+    panel: pd.DataFrame,
+    asof: pd.Timestamp,
+    held: set[str],
+    lookback: int = 20,
+) -> list[tuple[str, str, str, float]]:
+    """
+    Quant desk scan:
+      Bullish  — above 200 MA, IVR < 30 → call debit
+      Bearish  — below 200 MA, IVR > 50 → put debit (or call credit if very rich)
+      Neutral  — IVR > 50, between MAs → put credit (IC wing)
+    """
+    out: list[tuple[str, str, str, float]] = []
+    for symbol in panel.columns:
+        if symbol in held:
+            continue
+        hist = _hist(panel[symbol], asof)
+        ma50 = sma(hist, 50)
+        ma200 = sma(hist, 200)
+        iv, _fair, rank = _iv_context(panel[symbol], asof)
+        mom = lookback_return(hist, lookback)
+        if ma200 is None or iv is None or rank is None:
+            continue
+        px = float(hist.iloc[-1])
+
+        if px > ma200 and rank < 30.0:
+            score = (30.0 - rank) / 30.0 + max(mom or 0.0, 0.0)
+            out.append((symbol, "call", "debit", score))
+        elif px < ma200 and rank > 50.0:
+            score = (rank - 50.0) / 50.0 + abs(min(mom or 0.0, 0.0))
+            if rank >= 65.0:
+                out.append((symbol, "call", "credit", score))
+            else:
+                out.append((symbol, "put", "debit", score))
+        elif rank > 50.0 and ma50 is not None and min(ma50, ma200) <= px <= max(ma50, ma200):
+            score = (rank - 50.0) / 50.0
+            out.append((symbol, "put", "credit", score))
+    return out

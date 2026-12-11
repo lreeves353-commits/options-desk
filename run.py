@@ -57,6 +57,9 @@ def strategy_from_config(cfg: dict, override: str | None = None) -> StrategyConf
         vol_ratio_threshold=float(s.get("vol_ratio_threshold", 1.4)),
         quant_lookback=int(s.get("quant_lookback", 60)),
         quant_top_frac=float(s.get("quant_top_frac", 0.3)),
+        iv_rank_min=float(s.get("iv_rank_min", 50)),
+        sell_delta=float(s.get("sell_delta", 0.20)),
+        wing_delta=float(s.get("wing_delta", 0.10)),
         dte_target=s["dte_target"],
         long_delta=s["long_delta"],
         short_delta=s["short_delta"],
@@ -67,6 +70,7 @@ def strategy_from_config(cfg: dict, override: str | None = None) -> StrategyConf
         stop_loss_pct=s["stop_loss_pct"],
         min_dte_to_hold=s["min_dte_to_hold"],
         iv_annual=s["iv_annual"],
+        use_dynamic_iv=bool(s.get("use_dynamic_iv", True)),
         bid_ask_spread_pct=s["bid_ask_spread_pct"],
         risk_free_rate=cfg.get("risk_free_rate", 0.045),
     )

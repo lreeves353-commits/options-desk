@@ -71,6 +71,55 @@ def bs_delta(
     return float(norm.cdf(d1) - 1.0)
 
 
+def bs_theta(
+    spot: float,
+    strike: float,
+    dte: int,
+    r: float,
+    sigma: float,
+    right: str = "C",
+) -> float:
+    """Black–Scholes theta per calendar day (share basis, not ×100)."""
+    t = max(dte, 0) / 365.0
+    if t <= 0 or sigma <= 0 or spot <= 0 or strike <= 0:
+        return 0.0
+    d1, d2 = _d1_d2(spot, strike, t, r, sigma)
+    pdf = norm.pdf(d1)
+    first = -(spot * sigma * pdf) / (2.0 * math.sqrt(t))
+    if right == "C":
+        theta = first - r * strike * math.exp(-r * t) * norm.cdf(d2)
+    else:
+        theta = first + r * strike * math.exp(-r * t) * norm.cdf(-d2)
+    return float(theta / 365.0)
+
+
+def expected_move(spot: float, iv: float, days: int) -> float:
+    """Market-maker style: S × IV × sqrt(days/365)."""
+    if spot <= 0 or iv <= 0 or days <= 0:
+        return 0.0
+    return float(spot * iv * math.sqrt(days / 365.0))
+
+
+def probability_otm(
+    spot: float,
+    strike: float,
+    dte: int,
+    r: float,
+    sigma: float,
+    right: str = "C",
+) -> float:
+    """Risk-neutral Prob(finish OTM). For short premium ≈ rough POP proxy."""
+    t = max(dte, 0) / 365.0
+    if t <= 0 or sigma <= 0 or spot <= 0 or strike <= 0:
+        if right == "C":
+            return 1.0 if spot < strike else 0.0
+        return 1.0 if spot > strike else 0.0
+    _, d2 = _d1_d2(spot, strike, t, r, sigma)
+    if right == "C":
+        return float(norm.cdf(-d2))  # P(S_T < K)
+    return float(norm.cdf(d2))  # P(S_T > K) for puts
+
+
 def strike_for_delta(
     spot: float,
     target_delta: float,
