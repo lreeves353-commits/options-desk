@@ -24,7 +24,7 @@ from .signals import (
 )
 
 STRATEGY_CHOICES = (
-    ("midas_aggressive", "MIDAS aggressive — short-dated / high size"),
+    ("midas_aggressive", "MIDAS levered — same signals, 2× risk (+?)"),
     ("midas", "MIDAS call + put spreads (+31%)"),
     ("bear_market", "Bear market model (+2%)"),
     ("mean_reversion", "Mean reversion (RSI + Bollinger)"),
@@ -248,12 +248,9 @@ class MomentumBullCallSpread:
                 return out
             hist = closes.loc[:asof].dropna()
             vols = volumes[symbol].reindex(hist.index).fillna(0.0)
-            # Aggressive: wider touch band → more S/R bounce/reject entries.
-            touch = (
-                max(self.cfg.midas_touch_pct, 0.025)
-                if mode == "midas_aggressive"
-                else self.cfg.midas_touch_pct
-            )
+            # Levered MIDAS keeps the same S/R touch band as the +31% book.
+            # Extra aggression comes from sizing, not noisier entries.
+            touch = self.cfg.midas_touch_pct
             bull = midas_support_bounce_score(
                 hist, vols, self.cfg.midas_lookback, touch
             )
@@ -300,10 +297,8 @@ class MomentumBullCallSpread:
 
     def _debit_structure_params(self) -> tuple[float, float, int]:
         """Return (long_delta, short_delta, dte) for the active mode."""
-        mode = (self.cfg.name or "").lower()
-        if mode == "midas_aggressive":
-            # Closer-to-ATM long, wider wing, short-dated → more directional leverage.
-            return 0.70, 0.35, 21
+        # Levered MIDAS uses the same defined-risk structure as baseline MIDAS;
+        # aggression is applied in risk budgets / position counts only.
         return self.cfg.long_delta, self.cfg.short_delta, self.cfg.dte_target
 
     def _build_debit_spread(
@@ -548,10 +543,11 @@ class MomentumBullCallSpread:
         """Return (risk_per_trade, max_portfolio_risk, max_positions)."""
         mode = (source or self.cfg.name or "").lower()
         if mode in AGGRESSIVE_MODES or self.cfg.is_aggressive():
+            # ~2× the baseline 5%/20%/4 desk — amplify the winning MIDAS book.
             return (
-                max(self.cfg.risk_per_trade_pct, 0.12),
-                max(self.cfg.max_portfolio_risk_pct, 0.45),
-                max(self.cfg.max_positions, 6),
+                max(self.cfg.risk_per_trade_pct, 0.10),
+                max(self.cfg.max_portfolio_risk_pct, 0.35),
+                max(self.cfg.max_positions, 5),
             )
         return (
             self.cfg.risk_per_trade_pct,
@@ -674,17 +670,12 @@ class MomentumBullCallSpread:
         else:
             pnl_pct = (mark - pos.debit_paid) / pos.debit_paid
 
-        aggressive = (pos.source or "").lower() in AGGRESSIVE_MODES or self.cfg.is_aggressive()
-        take_profit = max(self.cfg.take_profit_pct, 0.90) if aggressive else self.cfg.take_profit_pct
-        stop_loss = min(self.cfg.stop_loss_pct, 0.40) if aggressive else self.cfg.stop_loss_pct
-        min_dte = 3 if aggressive else self.cfg.min_dte_to_hold
-
         reason = ""
-        if pnl_pct >= take_profit:
+        if pnl_pct >= self.cfg.take_profit_pct:
             reason = "take_profit"
-        elif pnl_pct <= -stop_loss:
+        elif pnl_pct <= -self.cfg.stop_loss_pct:
             reason = "stop_loss"
-        elif dte <= min_dte:
+        elif dte <= self.cfg.min_dte_to_hold:
             reason = "time_exit"
 
         if not reason:

@@ -416,22 +416,18 @@ def strategy_from_config(
         dte_target=s["dte_target"],
         long_delta=s["long_delta"],
         short_delta=s["short_delta"],
-        max_positions=max(int(s["max_positions"]), 6) if aggressive else s["max_positions"],
+        max_positions=max(int(s["max_positions"]), 5) if aggressive else s["max_positions"],
         risk_per_trade_pct=(
-            max(float(s["risk_per_trade_pct"]), 0.12) if aggressive else s["risk_per_trade_pct"]
+            max(float(s["risk_per_trade_pct"]), 0.10) if aggressive else s["risk_per_trade_pct"]
         ),
         max_portfolio_risk_pct=(
-            max(float(s["max_portfolio_risk_pct"]), 0.45)
+            max(float(s["max_portfolio_risk_pct"]), 0.35)
             if aggressive
             else s["max_portfolio_risk_pct"]
         ),
-        take_profit_pct=(
-            max(float(s["take_profit_pct"]), 0.90) if aggressive else s["take_profit_pct"]
-        ),
-        stop_loss_pct=(
-            min(float(s["stop_loss_pct"]), 0.40) if aggressive else s["stop_loss_pct"]
-        ),
-        min_dte_to_hold=3 if aggressive else s["min_dte_to_hold"],
+        take_profit_pct=s["take_profit_pct"],
+        stop_loss_pct=s["stop_loss_pct"],
+        min_dte_to_hold=s["min_dte_to_hold"],
         iv_annual=s["iv_annual"],
         use_dynamic_iv=bool(s.get("use_dynamic_iv", True)),
         bid_ask_spread_pct=s["bid_ask_spread_pct"],

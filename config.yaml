@@ -22,7 +22,7 @@ strategy:
   # Modes include model desk: iv_premium | probability | bear_market | quant_scan
   # Set name: ensemble (or pick multiple in the UI) to run models together.
   # Debit + credit defined-risk spreads (Black–Scholes synthetic pricing).
-  # Aggressive MIDAS: 21 DTE, higher delta, 12% risk/trade (more leverage than +31% desk).
+  # Levered MIDAS: same +31% signals/structure, ~2× risk budget.
   name: midas_aggressive
   ensemble_modes:
     - midas_aggressive
