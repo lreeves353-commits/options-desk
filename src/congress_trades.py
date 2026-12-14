@@ -1,9 +1,10 @@
 """Nancy Pelosi STOCK Act disclosures for copy-trading.
 
-Quiver Quant is a JS dashboard with no public JSON. Prefer:
-1. Capitol Stock Watch — parsed from House Clerk PTRs, includes filing URLs
-2. Tracefour — free JSON history with official clerk PDF links
-3. Cache on disk so Render cycles do not hammer the feeds
+Prefer clerk-parsed sources:
+1. House Clerk yearly PTR index (official filing dates + PDF links)
+2. OptimistFi yearly House JSON (transactions parsed from those PTRs)
+3. Capitol Stock Watch and Tracefour as supplements
+4. Cache on disk so Render cycles do not hammer the feeds
 """
 
 from __future__ import annotations
@@ -16,9 +17,13 @@ import subprocess
 import threading
 import urllib.error
 import urllib.request
+import xml.etree.ElementTree as ET
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+
+from .market_data import map_ticker
 
 ROOT = Path(__file__).resolve().parent.parent
 DATA_DIR = ROOT / "data"
@@ -29,6 +34,10 @@ CACHE_TTL = timedelta(hours=6)
 CSW_CSV = "https://www.capitolstockwatch.com/data/open-data/congress_trades_latest.csv"
 TRACEFOUR = "https://tracefour.com/v1/congress/nancy-pelosi"
 HOUSE_CLERK = "https://disclosures-clerk.house.gov/"
+CLERK_XML = "https://disclosures-clerk.house.gov/public_disc/financial-pdfs/{year}FD.xml"
+CLERK_PTR = "https://disclosures-clerk.house.gov/public_disc/ptr-pdfs/{year}/{doc_id}.pdf"
+OPTIMIST = "https://mcp.optimistfi.com/datasets/house/{year}.json"
+FEED_START_YEAR = 2018
 
 _lock = threading.Lock()
 _mem: dict[str, Any] | None = None
@@ -68,18 +77,25 @@ def _get(url: str, timeout: int = 25) -> bytes:
 def _parse_date(raw: str | None) -> date | None:
     if not raw:
         return None
-    text = str(raw).strip()[:10]
+    text = str(raw).strip()
     try:
-        return date.fromisoformat(text)
+        return date.fromisoformat(text[:10])
     except ValueError:
-        return None
+        pass
+    for fmt in ("%m/%d/%Y", "%m/%d/%y", "%Y/%m/%d"):
+        try:
+            return datetime.strptime(text[:10] if fmt.startswith("%Y") else text, fmt).date()
+        except ValueError:
+            continue
+    return None
 
 
 def _norm_ticker(raw: Any) -> str:
     ticker = str(raw or "").strip().upper()
     if ticker in {"", "N/A", "NA", "NONE", "--"}:
         return ""
-    return "".join(ch for ch in ticker if ch.isalnum() or ch in ".-")[:12]
+    ticker = "".join(ch for ch in ticker if ch.isalnum() or ch in ".-")[:12]
+    return map_ticker(ticker)
 
 
 def _is_buy(kind: str) -> bool:
@@ -163,6 +179,107 @@ def _from_csw_csv(raw: bytes) -> list[dict[str, Any]]:
     return rows
 
 
+def _amount_label(lo: float | None, hi: float | None) -> str:
+    if lo is None and hi is None:
+        return ""
+    if lo is not None and hi is not None:
+        return f"${lo:,.0f} - ${hi:,.0f}"
+    if lo is not None:
+        return f"${lo:,.0f}+"
+    return f"up to ${hi:,.0f}"
+
+
+def _clerk_pdf(year: int | str, doc_id: str) -> str:
+    return CLERK_PTR.format(year=year, doc_id=doc_id)
+
+
+def _doc_id_from_link(link: str) -> str:
+    text = str(link or "").rstrip("/")
+    if not text:
+        return ""
+    name = text.rsplit("/", 1)[-1]
+    if name.lower().endswith(".pdf"):
+        name = name[:-4]
+    return name if name.isdigit() else ""
+
+
+def _from_clerk_index(raw: bytes) -> dict[str, dict[str, str]]:
+    root = ET.fromstring(raw)
+    out: dict[str, dict[str, str]] = {}
+    for member in root:
+        vals = {child.tag: (child.text or "").strip() for child in member}
+        if vals.get("Last") != "Pelosi" or vals.get("First") != "Nancy":
+            continue
+        if vals.get("FilingType") != "P":
+            continue
+        doc_id = str(vals.get("DocID") or "").strip()
+        filed = _parse_date(vals.get("FilingDate"))
+        year = str(vals.get("Year") or "")
+        if not doc_id or not filed:
+            continue
+        out[doc_id] = {
+            "filing_date": filed.isoformat(),
+            "year": year or str(filed.year),
+            "source_link": _clerk_pdf(year or filed.year, doc_id),
+        }
+    return out
+
+
+def _from_optimist(raw: bytes, year: int) -> list[dict[str, Any]]:
+    payload = json.loads(raw.decode("utf-8"))
+    rows: list[dict[str, Any]] = []
+    for rec in payload.get("transactions") or []:
+        if str(rec.get("politician") or "").strip().lower() != "nancy pelosi":
+            continue
+        ticker = rec.get("ticker") or ""
+        if not ticker:
+            continue
+        kind = str(rec.get("txn_type") or "")
+        asset_type = str(rec.get("asset_type") or "")
+        asset = str(rec.get("asset") or asset_type)
+        if asset_type == "OP" or "option" in asset.lower():
+            asset = f"option {asset}".strip()
+        elif asset_type == "ST":
+            asset = asset or "stock"
+        doc_id = str(rec.get("doc_id") or "").strip()
+        filed = rec.get("filing_date") or rec.get("disclosure_date") or ""
+        item = _row(
+            ticker=ticker,
+            transaction_date=rec.get("txn_date") or "",
+            # Copy on the public clerk filing date, not the member notification date.
+            disclosure_date=filed,
+            kind=kind,
+            asset=asset,
+            amount=_amount_label(_to_float(rec.get("amount_low")), _to_float(rec.get("amount_high"))),
+            amount_min=_to_float(rec.get("amount_low")),
+            amount_max=_to_float(rec.get("amount_high")),
+            owner=str(rec.get("owner") or ""),
+            source="house_clerk_via_optimistfi",
+            source_link=_clerk_pdf(year, doc_id) if doc_id else HOUSE_CLERK,
+        )
+        if item:
+            if doc_id:
+                item["doc_id"] = doc_id
+            rows.append(item)
+    return rows
+
+
+def _apply_clerk_index(
+    rows: list[dict[str, Any]], index: dict[str, dict[str, str]]
+) -> list[dict[str, Any]]:
+    if not index:
+        return rows
+    for row in rows:
+        doc_id = str(row.get("doc_id") or _doc_id_from_link(row.get("source_link") or ""))
+        hit = index.get(doc_id)
+        if not hit:
+            continue
+        row["doc_id"] = doc_id
+        row["disclosure_date"] = hit["filing_date"]
+        row["source_link"] = hit["source_link"]
+    return rows
+
+
 def _from_tracefour(raw: bytes) -> list[dict[str, Any]]:
     payload = json.loads(raw.decode("utf-8"))
     trades = ((payload.get("data") or {}).get("trades")) or []
@@ -213,12 +330,24 @@ def _merge(primary: list[dict[str, Any]], extra: list[dict[str, Any]]) -> list[d
     return out
 
 
+def _cache_is_current(payload: dict[str, Any] | None) -> bool:
+    if not payload or not payload.get("trades"):
+        return False
+    names = {
+        str(feed.get("name") or "")
+        for feed in ((payload.get("sources") or {}).get("feeds") or [])
+    }
+    return "OptimistFi" in names and "House Clerk PTRs" in names
+
+
 def _load_cache() -> dict[str, Any] | None:
     if not CACHE_FILE.exists():
         return None
     try:
         payload = json.loads(CACHE_FILE.read_text())
     except (json.JSONDecodeError, OSError):
+        return None
+    if not _cache_is_current(payload):
         return None
     fetched = payload.get("fetched_at")
     try:
@@ -240,7 +369,7 @@ def _save_cache(payload: dict[str, Any]) -> None:
 def fetch_pelosi_trades(*, force: bool = False) -> dict[str, Any]:
     global _mem
     with _lock:
-        if not force and _mem is not None:
+        if not force and _mem is not None and _cache_is_current(_mem):
             fetched = _mem.get("fetched_at")
             try:
                 ts = datetime.fromisoformat(str(fetched))
@@ -257,19 +386,45 @@ def fetch_pelosi_trades(*, force: bool = False) -> dict[str, Any]:
                 return cached
 
         errors: list[str] = []
+        years = list(range(FEED_START_YEAR, _now().year + 1))
+        clerk_index: dict[str, dict[str, str]] = {}
+        optimist: list[dict[str, Any]] = []
         csw: list[dict[str, Any]] = []
         tf: list[dict[str, Any]] = []
+
+        def _fetch_year(year: int) -> tuple[int, dict[str, dict[str, str]], list[dict[str, Any]], list[str]]:
+            local_errors: list[str] = []
+            index: dict[str, dict[str, str]] = {}
+            rows: list[dict[str, Any]] = []
+            try:
+                index = _from_clerk_index(_get(CLERK_XML.format(year=year), timeout=40))
+            except Exception as exc:  # noqa: BLE001
+                local_errors.append(f"clerk {year}: {exc}")
+            try:
+                rows = _from_optimist(_get(OPTIMIST.format(year=year), timeout=60), year)
+            except Exception as exc:  # noqa: BLE001
+                local_errors.append(f"optimistfi {year}: {exc}")
+            return year, index, rows, local_errors
+
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            futures = [pool.submit(_fetch_year, year) for year in years]
+            for fut in as_completed(futures):
+                _year, index, rows, local_errors = fut.result()
+                clerk_index.update(index)
+                optimist.extend(rows)
+                errors.extend(local_errors)
+
         try:
-            csw = _from_csw_csv(_get(CSW_CSV))
+            csw = _from_csw_csv(_get(CSW_CSV, timeout=40))
         except Exception as exc:  # noqa: BLE001 — keep the other feed alive
             errors.append(f"capitolstockwatch: {exc}")
         try:
-            tf = _from_tracefour(_get(TRACEFOUR))
+            tf = _from_tracefour(_get(TRACEFOUR, timeout=40))
         except Exception as exc:  # noqa: BLE001
             errors.append(f"tracefour: {exc}")
 
-        # Capitol Stock Watch is closer to the clerk CSV; Tracefour fills history.
-        trades = _merge(csw, tf)
+        # Clerk-parsed OptimistFi is primary; older aggregators fill gaps.
+        trades = _apply_clerk_index(_merge(optimist, _merge(csw, tf)), clerk_index)
         payload = {
             "ok": bool(trades),
             "member": "Nancy Pelosi",
@@ -277,6 +432,16 @@ def fetch_pelosi_trades(*, force: bool = False) -> dict[str, Any]:
             "sources": {
                 "primary": "U.S. House Clerk PTRs",
                 "feeds": [
+                    {
+                        "name": "House Clerk PTRs",
+                        "url": HOUSE_CLERK,
+                        "note": "Official yearly PTR index and filing PDFs",
+                    },
+                    {
+                        "name": "OptimistFi",
+                        "url": OPTIMIST.format(year=_now().year),
+                        "note": "House Clerk PTR transactions parsed from the official PDFs",
+                    },
                     {
                         "name": "Capitol Stock Watch",
                         "url": CSW_CSV,
@@ -286,11 +451,6 @@ def fetch_pelosi_trades(*, force: bool = False) -> dict[str, Any]:
                         "name": "Tracefour",
                         "url": TRACEFOUR,
                         "note": "Free STOCK Act JSON with clerk PDF links",
-                    },
-                    {
-                        "name": "House Clerk",
-                        "url": HOUSE_CLERK,
-                        "note": "Official filings (source of truth)",
                     },
                 ],
                 "skipped": "Quiver Quant is JS-only and has no public JSON feed",
@@ -316,6 +476,7 @@ def fetch_pelosi_trades(*, force: bool = False) -> dict[str, Any]:
             if stale.get("trades"):
                 stale["stale"] = True
                 stale["errors"] = errors
+                stale["tickers"] = pelosi_tickers(stale.get("trades") or [])
                 _mem = stale
                 return stale
         _mem = payload
@@ -332,7 +493,7 @@ def pelosi_tickers(trades: list[dict[str, Any]] | None = None) -> list[str]:
             continue
         seen.add(ticker)
         out.append(ticker)
-        if len(out) >= 24:
+        if len(out) >= 30:
             break
     if len(out) < 2:
         out = ["NVDA", "AAPL", "GOOGL", "AMZN", "MSFT"]

@@ -11,6 +11,7 @@ import yfinance as yf
 
 from .day_trading import DayConfig, DayPosition, DayTrader
 from .history import append_equity
+from .market_data import last_finite_price, map_ticker
 from .options_pricing import make_quote, strike_for_delta
 from .strategy import MomentumBullCallSpread, StrategyConfig
 
@@ -31,6 +32,7 @@ def latest_market(
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     # Calendar days ≈ trading days × 1.5 so IV-rank warm-ups have enough bars.
     period_days = max(int(lookback_days * 1.6) + 20, lookback_days + 10)
+    symbols = [map_ticker(sym) for sym in symbols if map_ticker(sym)]
     data = yf.download(
         symbols,
         period=f"{period_days}d",
@@ -57,11 +59,11 @@ def latest_market(
         lows.columns = symbols[:1]
     for frame in (closes, volumes, opens, highs, lows):
         frame.index = pd.to_datetime(frame.index).tz_localize(None)
-    closes = closes.dropna(how="all")
-    volumes = volumes.reindex(closes.index).fillna(0.0)
-    opens = opens.reindex(closes.index)
-    highs = highs.reindex(closes.index)
-    lows = lows.reindex(closes.index)
+    closes = closes.dropna(how="all").dropna(axis=1, how="all")
+    volumes = volumes.reindex(index=closes.index, columns=closes.columns).fillna(0.0)
+    opens = opens.reindex(index=closes.index, columns=closes.columns)
+    highs = highs.reindex(index=closes.index, columns=closes.columns)
+    lows = lows.reindex(index=closes.index, columns=closes.columns)
     return closes, volumes, opens, highs, lows
 
 
@@ -136,7 +138,7 @@ def run_paper_once(
         actions.append(f"DROP {pos.id} {pos.underlying} reason=universe_change")
 
     for pos in list(strat.open_positions):
-        spot = float(panel[pos.underlying].dropna().iloc[-1])
+        spot = last_finite_price(panel[pos.underlying])
         if strat.maybe_exit(pos, spot, asof):
             if getattr(pos, "structure", "debit") == "credit":
                 cash -= pos.exit_credit * 100.0 * pos.contracts
@@ -149,12 +151,12 @@ def run_paper_once(
     held = {p.underlying for p in strat.open_positions}
     mtm = 0.0
     for pos in strat.open_positions:
-        spot = float(panel[pos.underlying].dropna().iloc[-1])
+        spot = last_finite_price(panel[pos.underlying])
         mtm += strat.position_mtm(pos, spot, asof)
     equity = cash + mtm
 
     # Build a mini panel for signal generation (need history).
-    hist_panel = panel.dropna(how="any")
+    hist_panel = panel.dropna(how="all").dropna(axis=1, how="all")
     hist_vol = volumes.reindex(hist_panel.index).fillna(0.0)
     min_bars = strategy_cfg.min_history_bars()
     if len(hist_panel) > min_bars:
@@ -192,7 +194,7 @@ def run_paper_once(
     mtm = 0.0
     open_dump = []
     for pos in strat.open_positions:
-        spot = float(panel[pos.underlying].dropna().iloc[-1])
+        spot = last_finite_price(panel[pos.underlying])
         mark = strat.mark_spread(pos, spot, asof)
         mtm += strat.position_mtm(pos, spot, asof)
         open_dump.append(
@@ -310,7 +312,7 @@ def run_day_paper_once(
         actions.append(f"DROP {pos.id} {pos.underlying} reason=universe_change")
 
     for pos in list(trader.open_positions):
-        spot = float(panel[pos.underlying].dropna().iloc[-1])
+        spot = last_finite_price(panel[pos.underlying])
         if trader.maybe_exit(pos, spot, asof):
             proceeds = float(pos.exit_price or 0.0) * pos.shares
             if pos.side == "long":
@@ -324,12 +326,12 @@ def run_day_paper_once(
 
     held = {p.underlying for p in trader.open_positions}
     mtm = sum(
-        trader.position_mtm(p, float(panel[p.underlying].dropna().iloc[-1]))
+        trader.position_mtm(p, last_finite_price(panel[p.underlying]))
         for p in trader.open_positions
     )
     equity = cash + mtm
 
-    hist_panel = panel.dropna(how="any")
+    hist_panel = panel.dropna(how="all").dropna(axis=1, how="all")
     hist_vol = volumes.reindex(hist_panel.index).fillna(0.0)
     hist_open = opens.reindex(hist_panel.index)
     hist_high = highs.reindex(hist_panel.index)
@@ -365,7 +367,7 @@ def run_day_paper_once(
                 f"x{pos.shares} @{pos.entry_price:.2f}"
             )
             mtm = sum(
-                trader.position_mtm(p, float(panel[p.underlying].dropna().iloc[-1]))
+                trader.position_mtm(p, last_finite_price(panel[p.underlying]))
                 for p in trader.open_positions
             )
             equity = cash + mtm
@@ -373,7 +375,7 @@ def run_day_paper_once(
     open_dump = []
     mtm = 0.0
     for pos in trader.open_positions:
-        spot = float(panel[pos.underlying].dropna().iloc[-1])
+        spot = last_finite_price(panel[pos.underlying])
         mark = trader.mark_price(pos, spot)
         mtm += trader.position_mtm(pos, spot)
         open_dump.append(

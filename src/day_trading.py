@@ -503,7 +503,7 @@ class DayTrader:
                 if not symbol or symbol in held or symbol not in panel.columns:
                     continue
                 spot = float(panel.loc[asof, symbol])
-                if spot <= 0:
+                if not (spot > 0):
                     continue
                 score = float(row.get("amount_mid") or 25_000.0) / 1_000_000.0
                 if "option" in str(row.get("asset") or "").lower():
@@ -528,7 +528,7 @@ class DayTrader:
                 if symbol in held or symbol not in panel.columns:
                     continue
                 spot = float(panel.loc[asof, symbol])
-                if spot <= 0:
+                if not (spot > 0):
                     continue
                 side = "long" if spread_type == "call" else "short"
                 signals.append(
@@ -547,7 +547,7 @@ class DayTrader:
             if symbol in held:
                 continue
             spot = float(panel.loc[asof, symbol])
-            if spot <= 0:
+            if not (spot > 0):
                 continue
             closes = _hist(panel[symbol], asof)
             vol_s = (
@@ -694,6 +694,8 @@ class DayTrader:
 
     def maybe_exit(self, pos: DayPosition, spot: float, asof: date) -> bool:
         if pos.status != "open":
+            return False
+        if not (spot > 0):
             return False
         mark = self.mark_price(pos, spot)
         if pos.side == "long":

@@ -693,6 +693,8 @@ class MomentumBullCallSpread:
     def maybe_exit(self, pos: Position, spot: float, asof: date) -> bool:
         if pos.status != "open":
             return False
+        if not (spot > 0):
+            return False
 
         elapsed = (asof - pos.opened_on).days
         dte = max(pos.long_call.dte_at_entry - elapsed, 0)

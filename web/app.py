@@ -37,6 +37,7 @@ from src.backtest import (
     run_day_backtest,
 )
 from src.congress_trades import fetch_pelosi_trades, pelosi_tickers
+from src.market_data import tradable_symbols
 from src.day_trading import (
     DAY_STRATEGY_CHOICES,
     DAY_STRATEGY_IDS,
@@ -209,7 +210,9 @@ def normalize_symbols(symbols: list[str] | tuple[str, ...] | None) -> list[str]:
 
 def pelosi_book() -> list[str]:
     live = normalize_symbols(pelosi_tickers())
-    return live or list(UNIVERSE_PRESETS["pelosi"])
+    priced = tradable_symbols(live) if live else []
+    book = normalize_symbols(priced or live)
+    return book or list(UNIVERSE_PRESETS["pelosi"])
 
 
 def selected_universe(cfg: dict | None = None) -> list[str]:
@@ -225,23 +228,26 @@ def book_for_modes(
     cfg: dict | None = None,
     modes: list[str] | None = None,
     requested: list[str] | None = None,
+    exclusive_pelosi: bool | None = None,
 ) -> list[str]:
-    """Expand the tradable book when a Pelosi copy-trade model is active."""
+    """Use her disclosed stocks when a Pelosi copy-trade model is active."""
     cfg = cfg or load_config()
     modes = list(modes or selected_strategies(cfg))
     tickers = normalize_symbols(requested) if requested else selected_universe(cfg)
-    if not modes or not any(m in PELOSI_MODES for m in modes):
-        return tickers
-    extra = pelosi_book()
-    if all(m in PELOSI_MODES for m in modes) and not requested:
-        return extra or tickers
-    return normalize_symbols(list(tickers) + extra)
+    pelosi_on = bool(modes) and any(m in PELOSI_MODES for m in modes)
+    if exclusive_pelosi is None:
+        exclusive_pelosi = pelosi_on
+    if exclusive_pelosi and pelosi_on:
+        return pelosi_book() or tickers
+    if pelosi_on:
+        return normalize_symbols(list(tickers) + pelosi_book())
+    return tickers
 
 
 def apply_mode_universe(
     modes: list[str], method: str, force_day_rocket: bool = False
 ) -> list[str]:
-    if modes and all(m in PELOSI_MODES for m in modes):
+    if modes and any(m in PELOSI_MODES for m in modes):
         return save_selected_universe(pelosi_book())
     if force_day_rocket and normalize_method(method) == "day":
         return save_selected_universe(UNIVERSE_PRESETS["rocket"])
@@ -1014,7 +1020,12 @@ def _run_compare_job(
             modes = [k for k, _ in STRATEGY_CHOICES]
         base_cfg = strategy_from_config(cfg, overrides=[modes[0]])
         compare_fn = run_compare_backtests
-    tickers = book_for_modes(cfg, modes, requested=normalize_symbols(symbols) if symbols else None)
+    tickers = book_for_modes(
+        cfg,
+        modes,
+        requested=normalize_symbols(symbols) if symbols else None,
+        exclusive_pelosi=bool(modes) and all(m in PELOSI_MODES for m in modes),
+    )
     if len(tickers) < 2:
         raise ValueError("Select at least 2 tickers")
     comparisons = compare_fn(
@@ -1120,10 +1131,17 @@ def _run_backtest_job(
             save_selected_strategies(modes, method="day")
         day_cfg = day_config_from_config(cfg, overrides=modes or None, override=strategy)
         active = day_cfg.active_modes()
-        tickers = book_for_modes(cfg, modes or None, requested=normalize_symbols(symbols) if symbols else None)
+        tickers = book_for_modes(
+            cfg,
+            modes or None,
+            requested=normalize_symbols(symbols) if symbols else None,
+            exclusive_pelosi=bool(modes) and any(m in PELOSI_MODES for m in modes),
+        )
         if len(tickers) < 2:
             raise ValueError("Select at least 2 tickers")
-        if symbols:
+        if modes and any(m in PELOSI_MODES for m in modes):
+            save_selected_universe(tickers)
+        elif symbols:
             save_selected_universe(tickers)
         elif modes:
             apply_mode_universe(modes, "day")
@@ -1145,10 +1163,17 @@ def _run_backtest_job(
                 modes = normalize_modes([strategy])
         if modes:
             save_selected_strategies(modes, method="options")
-        tickers = book_for_modes(cfg, modes or None, requested=normalize_symbols(symbols) if symbols else None)
+        tickers = book_for_modes(
+            cfg,
+            modes or None,
+            requested=normalize_symbols(symbols) if symbols else None,
+            exclusive_pelosi=bool(modes) and any(m in PELOSI_MODES for m in modes),
+        )
         if len(tickers) < 2:
             raise ValueError("Select at least 2 tickers")
-        if symbols:
+        if modes and any(m in PELOSI_MODES for m in modes):
+            save_selected_universe(tickers)
+        elif symbols:
             save_selected_universe(tickers)
         elif modes:
             apply_mode_universe(modes, "options")
@@ -1222,7 +1247,7 @@ async def api_pelosi():
                 "stale": bool(payload.get("stale")),
                 "errors": payload.get("errors") or [],
                 "count": len(trades),
-                "tickers": payload.get("tickers") or pelosi_book(),
+                "tickers": pelosi_book() or payload.get("tickers") or [],
                 "trades": trades[:40],
                 "note": (
                     "Copy on disclosure/filing date, not the trade date. "

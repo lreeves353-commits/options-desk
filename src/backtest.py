@@ -18,6 +18,7 @@ from .market_data import (
     aligned_close_panel,
     aligned_field_panel,
     aligned_volume_panel,
+    last_finite_price,
     load_universe,
 )
 from .options_metrics import iv_cache_context
@@ -109,7 +110,10 @@ def _run_backtest_on_panel_uncached(
         row = price[i]
 
         def spot_of(sym: str) -> float:
-            return float(row[col_of[sym]])
+            val = float(row[col_of[sym]])
+            if np.isfinite(val) and val > 0:
+                return val
+            return last_finite_price(panel[sym].iloc[: i + 1])
 
         # Mark / exit open positions first (only once the sim window starts).
         if trading:
@@ -176,7 +180,9 @@ def _run_backtest_on_panel_uncached(
     last_day = dates[-1].date()
     last_row = price[-1]
     for pos in list(strat.open_positions):
-        spot = float(last_row[col_of[pos.underlying]])
+        spot = spot_of(pos.underlying)
+        if not np.isfinite(spot) or spot <= 0:
+            spot = last_finite_price(panel[pos.underlying])
         mark = strat.mark_spread(pos, spot, last_day)
         pos.status = "closed"
         pos.closed_on = last_day
@@ -365,7 +371,10 @@ def _run_day_backtest_on_panel(
         row = price[i]
 
         def spot_of(sym: str) -> float:
-            return float(row[col_of[sym]])
+            val = float(row[col_of[sym]])
+            if np.isfinite(val) and val > 0:
+                return val
+            return last_finite_price(panel[sym].iloc[: i + 1])
 
         if trading:
             open_pos = trader.open_positions
@@ -436,7 +445,9 @@ def _run_day_backtest_on_panel(
     last_day = dates[-1].date()
     last_row = price[-1]
     for pos in list(trader.open_positions):
-        spot = float(last_row[col_of[pos.underlying]])
+        spot = spot_of(pos.underlying)
+        if not np.isfinite(spot) or spot <= 0:
+            spot = last_finite_price(panel[pos.underlying])
         mark = trader.mark_price(pos, spot)
         pos.status = "closed"
         pos.closed_on = last_day

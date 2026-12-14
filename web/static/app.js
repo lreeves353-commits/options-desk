@@ -19,6 +19,8 @@ let optionsChoices = [];
 let dayChoices = [];
 let methodSwitching = false;
 let currentUser = null;
+let pelosiTickers = [];
+let pelosiSelecting = false;
 
 function setAccountUi(user) {
   currentUser = user;
@@ -327,14 +329,44 @@ function renderStrategyPicks(choices, selected) {
   box.querySelectorAll("input").forEach((el) => {
     el.addEventListener("change", () => {
       el.closest("label")?.classList.toggle("on", el.checked);
+      if (el.checked && isPelosiMode(el.value)) {
+        selectPelosiOnly(el.value);
+        applyPelosiBookNow();
+      }
       persistDeskSelection();
     });
   });
 }
 
+function isPelosiMode(id) {
+  return id === "pelosi" || id === "day_pelosi";
+}
+
+function pelosiSelected() {
+  return selectedStrategyIds().some(isPelosiMode);
+}
+
+function selectPelosiOnly(id) {
+  document.querySelectorAll("#strategy-picks input[type=checkbox]").forEach((box) => {
+    const on = box.value === id;
+    box.checked = on;
+    box.closest("label")?.classList.toggle("on", on);
+  });
+}
+
+function applyPelosiBookNow() {
+  const preset = universePresets.find((p) => p.id === "pelosi");
+  const symbols = (pelosiTickers.length ? pelosiTickers : preset?.symbols) || [];
+  if (symbols.length < 2) return;
+  universeDirty = false;
+  renderUniverseChips(symbols);
+  setUniverseStatus(`Pelosi stocks selected automatically · ${symbols.length} tickers`);
+}
+
 async function persistDeskSelection() {
   const strategies = selectedStrategyIds();
   if (!strategies.length) return;
+  pelosiSelecting = pelosiSelected();
   try {
     const res = await fetch("/api/method", {
       method: "POST",
@@ -345,9 +377,17 @@ async function persistDeskSelection() {
     if (res.ok && data.ok && Array.isArray(data.symbols) && data.symbols.length) {
       renderUniverseChips(data.symbols);
       universeDirty = false;
+      if (pelosiSelected()) {
+        pelosiTickers = data.symbols;
+        setUniverseStatus(`Pelosi stocks selected automatically · ${data.symbols.length} tickers`);
+      } else {
+        setUniverseStatus(`${data.symbols.length} tickers active`);
+      }
     }
   } catch {
     /* keep local checks; next method switch or sim will retry */
+  } finally {
+    pelosiSelecting = false;
   }
 }
 
@@ -405,7 +445,7 @@ function syncUniverseFromBot(bot) {
       universePresets.some((p, i) => p.id !== bot.universe_presets[i]?.id);
     if (need) renderUniversePresets(bot.universe_presets);
   }
-  if (universeDirty) return;
+  if (universeDirty || pelosiSelecting) return;
   if (Array.isArray(bot.universe)) {
     const same =
       universeSymbols.length === bot.universe.length &&
@@ -608,7 +648,11 @@ async function loadPelosi() {
   try {
     const res = await fetch("/api/pelosi");
     const data = await res.json();
+    if (Array.isArray(data.tickers) && data.tickers.length) {
+      pelosiTickers = data.tickers;
+    }
     renderPelosi(data);
+    if (pelosiSelected()) applyPelosiBookNow();
   } catch (err) {
     renderPelosi({ ok: false, error: String(err), trades: [] });
   }
@@ -979,6 +1023,10 @@ async function runSimulation(event) {
   if (!strategies.length) {
     status.textContent = "Select at least one model";
     return;
+  }
+  if (!compare) {
+    await persistDeskSelection();
+    if (pelosiSelected()) applyPelosiBookNow();
   }
   const symbols = [...universeSymbols];
   if (symbols.length < 2) {
