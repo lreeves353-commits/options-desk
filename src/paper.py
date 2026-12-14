@@ -137,6 +137,22 @@ def run_paper_once(
         pos.exit_reason = "universe_change"
         actions.append(f"DROP {pos.id} {pos.underlying} reason=universe_change")
 
+    copy_only = strategy_cfg.active_modes() == ["pelosi"]
+    if copy_only:
+        for pos in list(strat.open_positions):
+            if getattr(pos, "source", "") == "pelosi":
+                continue
+            spot = last_finite_price(panel[pos.underlying]) if pos.underlying in panel.columns else 0.0
+            if not strat.close_now(pos, spot, asof, "model_change"):
+                continue
+            if getattr(pos, "structure", "debit") == "credit":
+                cash -= pos.exit_credit * 100.0 * pos.contracts
+            else:
+                cash += pos.exit_credit * 100.0 * pos.contracts
+            actions.append(
+                f"CLOSE {pos.id} {pos.underlying} pnl={pos.pnl:.2f} reason=model_change"
+            )
+
     for pos in list(strat.open_positions):
         spot = last_finite_price(panel[pos.underlying])
         if strat.maybe_exit(pos, spot, asof):
@@ -310,6 +326,24 @@ def run_day_paper_once(
         pos.pnl = 0.0
         pos.exit_reason = "universe_change"
         actions.append(f"DROP {pos.id} {pos.underlying} reason=universe_change")
+
+    copy_only = day_cfg.active_modes() == ["day_pelosi"]
+    if copy_only:
+        for pos in list(trader.open_positions):
+            if pos.source == "day_pelosi":
+                continue
+            spot = last_finite_price(panel[pos.underlying]) if pos.underlying in panel.columns else 0.0
+            if not trader.close_now(pos, spot, asof, "model_change"):
+                continue
+            proceeds = float(pos.exit_price or 0.0) * pos.shares
+            if pos.side == "long":
+                cash += proceeds
+            else:
+                cash -= proceeds
+            actions.append(
+                f"CLOSE {pos.id} {pos.underlying} {pos.side} "
+                f"pnl={pos.pnl:.2f} reason=model_change"
+            )
 
     for pos in list(trader.open_positions):
         spot = last_finite_price(panel[pos.underlying])

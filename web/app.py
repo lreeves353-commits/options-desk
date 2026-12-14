@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -90,6 +91,7 @@ runtime: dict[str, Any] = {
     "next_cycle_at": None,
     "backtest_busy": False,
 }
+_cycle_lock = threading.Lock()
 
 
 class BacktestRequest(BaseModel):
@@ -548,6 +550,11 @@ def strategy_from_config(
 
 
 def run_cycle() -> dict:
+    with _cycle_lock:
+        return _run_cycle_locked()
+
+
+def _run_cycle_locked() -> dict:
     cfg = load_config()
     paper = cfg["paper"]
     method = selected_method(cfg)
@@ -1280,14 +1287,25 @@ async def api_backtest_get():
 @app.post("/api/method")
 async def api_method_set(body: MethodRequest):
     try:
+        prior_method = selected_method()
+        prior_modes = selected_strategies(method=prior_method)
         method = save_selected_method(body.method)
         if body.strategies is not None:
             modes = body.strategies
         else:
-            modes = list(DEFAULT_DAY_ENSEMBLE if method == "day" else DEFAULT_ENSEMBLE)
+            # Restore the last saved models for this method so switching
+            # Options ↔ Day does not wipe Nancy Pelosi copy.
+            modes = selected_strategies(method=method)
         save_selected_strategies(modes, method=method)
         active = selected_strategies(method=method)
         symbols = apply_mode_universe(active, method, force_day_rocket=method == "day")
+        cycle_error = None
+        snapshot = None
+        if method != prior_method or active != prior_modes:
+            try:
+                snapshot = await asyncio.to_thread(run_cycle)
+            except Exception as exc:  # noqa: BLE001
+                cycle_error = str(exc)
         return JSONResponse(
             {
                 "ok": True,
@@ -1297,6 +1315,8 @@ async def api_method_set(body: MethodRequest):
                     {"id": k, "label": v} for k, v in strategy_choices_for(method)
                 ],
                 "symbols": symbols,
+                "cycle_error": cycle_error,
+                "open_positions": (snapshot or {}).get("open_positions") or [],
             }
         )
     except ValueError as exc:

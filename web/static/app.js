@@ -330,10 +330,13 @@ function renderStrategyPicks(choices, selected) {
     .join("");
   box.querySelectorAll("input").forEach((el) => {
     el.addEventListener("change", () => {
-      el.closest("label")?.classList.toggle("on", el.checked);
-      if (el.checked && isPelosiMode(el.value)) {
+      if (isPelosiMode(el.value)) {
+        // Clicking her model always selects the copy desk. A second click
+        // must not toggle her off, which looked like the box deselecting.
         selectPelosiOnly(el.value);
         applyPelosiBookNow();
+      } else {
+        el.closest("label")?.classList.toggle("on", el.checked);
       }
       persistDeskSelection();
     });
@@ -393,6 +396,18 @@ async function persistDeskSelection() {
           setUniverseStatus(`${data.symbols.length} tickers active`);
         }
       }
+      const simStatus = document.getElementById("sim-status");
+      const runBtn = document.getElementById("run-sim");
+      if (simStatus && !runBtn?.disabled) {
+        simStatus.textContent = pelosiSelected()
+          ? `Nancy Pelosi copy selected · ${selectedMethod()} desk is copying her disclosed stocks`
+          : `${selectedStrategyIds().join(", ")} selected`;
+      }
+      if (data.cycle_error && simStatus) {
+        simStatus.textContent = data.cycle_error;
+      }
+      loadMetrics();
+      await refresh();
     }
   } catch {
     /* keep local checks; next method switch or sim will retry */
@@ -800,6 +815,7 @@ async function refresh() {
   const method = bot.method === "day" ? "day" : "options";
   if (!methodSwitching && method !== currentMethod) {
     setTradeMethod(method, { silent: true });
+    loadLastSim();
   } else {
     updateOpenHead(currentMethod);
     const metricsPanel = document.getElementById("metrics-panel");
@@ -1015,7 +1031,17 @@ async function loadLastSim() {
     const res = await fetch("/api/backtest");
     if (!res.ok) return;
     const data = await res.json();
-    if (data.ok) renderSimMetrics(data);
+    if (!data.ok) return;
+    if (data.method && data.method !== selectedMethod()) {
+      const status = document.getElementById("sim-status");
+      if (status) {
+        status.textContent = pelosiSelected()
+          ? `Nancy Pelosi copy selected · run a ${selectedMethod()} simulation for this desk`
+          : `Last simulation was ${data.method}. Run again for this desk.`;
+      }
+      return;
+    }
+    renderSimMetrics(data);
   } catch {
     /* ignore */
   }
@@ -1128,25 +1154,17 @@ async function switchTradeMethod(method) {
   const next = method === "day" ? "day" : "options";
   if (next === currentMethod && !methodSwitching) {
     setTradeMethod(next, { silent: true });
+    await loadLastSim();
     return;
   }
   methodSwitching = true;
   setTradeMethod(next, { silent: true });
-  const choices = next === "day" ? dayChoices : optionsChoices;
-  const selected =
-    next === "day" ? ["day_swing_momentum"] : ["midas", "bear_market", "mean_reversion"];
-  if (choices.length) renderStrategyPicks(choices, selected);
   const status = document.getElementById("sim-status");
   try {
     const res = await fetch("/api/method", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        method: next,
-        strategies: selectedStrategyIds().length
-          ? selectedStrategyIds()
-          : selected.slice(0, Math.min(5, selected.length)),
-      }),
+      body: JSON.stringify({ method: next }),
     });
     const data = await res.json();
     if (!res.ok || !data.ok) {
@@ -1159,14 +1177,22 @@ async function switchTradeMethod(method) {
     if (Array.isArray(data.symbols) && data.symbols.length) {
       renderUniverseChips(data.symbols);
       universeDirty = false;
+      if ((data.strategies || []).some(isPelosiMode)) {
+        pelosiTickers = data.symbols;
+        setUniverseStatus(`Pelosi stocks selected automatically · ${data.symbols.length} tickers`);
+      } else {
+        setUniverseStatus(`${data.symbols.length} tickers active`);
+      }
     }
     if (status) {
-      status.textContent =
-        next === "day"
-          ? "Day trading: rocket swing momentum (+103%)"
-          : "Options: MIDAS winner desk selected";
+      status.textContent = (data.strategies || []).some(isPelosiMode)
+        ? `Nancy Pelosi copy selected · ${next} desk is copying her disclosed stocks`
+        : `${next === "day" ? "Day trading" : "Options"} desk selected`;
     }
+    if (data.cycle_error && status) status.textContent = data.cycle_error;
+    loadMetrics();
     await refresh();
+    await loadLastSim();
   } catch (err) {
     if (status) status.textContent = String(err);
   } finally {
@@ -1226,8 +1252,7 @@ document.getElementById("refresh-logs")?.addEventListener("click", () => {
 });
 
 refreshAuth();
-refresh();
-loadLastSim();
+refresh().then(() => loadLastSim());
 loadMetrics();
 loadPelosi();
 setInterval(refresh, 15000);

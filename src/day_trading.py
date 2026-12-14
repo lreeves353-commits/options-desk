@@ -733,3 +733,19 @@ class DayTrader:
         pos.exit_reason = reason
         self._day_realized[asof] = self._day_realized.get(asof, 0.0) + float(pos.pnl)
         return True
+
+    def close_now(self, pos: DayPosition, spot: float, asof: date, reason: str) -> bool:
+        """Close immediately when the desk switches models or the book changes."""
+        if pos.status != "open":
+            return False
+        mark = self.mark_price(pos, spot) if spot > 0 else float(pos.entry_price)
+        pos.status = "closed"
+        pos.closed_on = asof
+        pos.exit_price = mark
+        if pos.side == "long":
+            pos.pnl = (mark - pos.entry_price) * pos.shares
+        else:
+            pos.pnl = (pos.entry_price - mark) * pos.shares
+        pos.exit_reason = reason
+        self._day_realized[asof] = self._day_realized.get(asof, 0.0) + float(pos.pnl)
+        return True

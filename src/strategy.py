@@ -739,6 +739,22 @@ class MomentumBullCallSpread:
         pos.exit_reason = reason
         return True
 
+    def close_now(self, pos: Position, spot: float, asof: date, reason: str) -> bool:
+        """Close immediately when the desk switches models or the book changes."""
+        if pos.status != "open":
+            return False
+        structure = getattr(pos, "structure", "debit")
+        mark = self.mark_spread(pos, spot, asof) if spot > 0 else float(pos.debit_paid)
+        pos.status = "closed"
+        pos.closed_on = asof
+        pos.exit_credit = mark
+        if structure == "credit":
+            pos.pnl = (pos.debit_paid - mark) * 100.0 * pos.contracts
+        else:
+            pos.pnl = (mark - pos.debit_paid) * 100.0 * pos.contracts
+        pos.exit_reason = reason
+        return True
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "positions": [
