@@ -36,6 +36,7 @@ from src.backtest import (
     run_compare_day_backtests,
     run_day_backtest,
 )
+from src.congress_trades import fetch_pelosi_trades, pelosi_tickers
 from src.day_trading import (
     DAY_STRATEGY_CHOICES,
     DAY_STRATEGY_IDS,
@@ -74,7 +75,10 @@ UNIVERSE_PRESETS: dict[str, list[str]] = {
     "defense_power": ["ITA", "LMT", "RTX", "NOC", "XLU", "CEG", "VST", "CCJ", "FCX", "AVGO"],
     # Proven 2026-01-01..2026-12-01 with day_swing_momentum (~+103%).
     "rocket": ["NVDA", "TSLA", "SMH", "AVGO", "META", "AMD", "PLTR", "MU", "ARM", "QQQ"],
+    "pelosi": ["NVDA", "AAPL", "GOOGL", "AMZN", "MSFT", "INTC", "UBER", "BE", "DIS"],
 }
+
+PELOSI_MODES = frozenset({"day_pelosi", "pelosi"})
 
 runtime: dict[str, Any] = {
     "started_at": None,
@@ -203,6 +207,11 @@ def normalize_symbols(symbols: list[str] | tuple[str, ...] | None) -> list[str]:
     return out
 
 
+def pelosi_book() -> list[str]:
+    live = normalize_symbols(pelosi_tickers())
+    return live or list(UNIVERSE_PRESETS["pelosi"])
+
+
 def selected_universe(cfg: dict | None = None) -> list[str]:
     cfg = cfg or load_config()
     saved = load_json(UNIVERSE_FILE, default={}) or {}
@@ -210,6 +219,33 @@ def selected_universe(cfg: dict | None = None) -> list[str]:
     if symbols:
         return symbols
     return normalize_symbols(cfg.get("universe") or []) or list(UNIVERSE_PRESETS["theme"])
+
+
+def book_for_modes(
+    cfg: dict | None = None,
+    modes: list[str] | None = None,
+    requested: list[str] | None = None,
+) -> list[str]:
+    """Expand the tradable book when a Pelosi copy-trade model is active."""
+    cfg = cfg or load_config()
+    modes = list(modes or selected_strategies(cfg))
+    tickers = normalize_symbols(requested) if requested else selected_universe(cfg)
+    if not modes or not any(m in PELOSI_MODES for m in modes):
+        return tickers
+    extra = pelosi_book()
+    if all(m in PELOSI_MODES for m in modes) and not requested:
+        return extra or tickers
+    return normalize_symbols(list(tickers) + extra)
+
+
+def apply_mode_universe(
+    modes: list[str], method: str, force_day_rocket: bool = False
+) -> list[str]:
+    if modes and all(m in PELOSI_MODES for m in modes):
+        return save_selected_universe(pelosi_book())
+    if force_day_rocket and normalize_method(method) == "day":
+        return save_selected_universe(UNIVERSE_PRESETS["rocket"])
+    return selected_universe()
 
 
 def save_selected_universe(symbols: list[str]) -> list[str]:
@@ -398,7 +434,8 @@ def day_config_from_config(
     if not modes:
         modes = selected_strategies(cfg, method="day")
     name = "ensemble" if len(modes) > 1 else modes[0]
-    return DayConfig(
+    pelosi_only = bool(modes) and all(m == "day_pelosi" for m in modes)
+    cfg_out = DayConfig(
         name=name,
         ensemble_modes=modes if len(modes) > 1 else [],
         lookback_days=int(s.get("lookback_days", 5)),
@@ -426,16 +463,19 @@ def day_config_from_config(
         orb_volume_mult=float(s.get("orb_volume_mult", 1.8)),
         flow_volume_mult=float(s.get("flow_volume_mult", 1.5)),
         flow_range_frac=float(s.get("flow_range_frac", 0.2)),
-        max_positions=int(s.get("max_positions", 3)),
+        max_positions=5 if pelosi_only else int(s.get("max_positions", 3)),
         long_only=bool(s.get("long_only", True)),
         risk_per_trade_pct=float(s.get("risk_per_trade_pct", 0.03)),
-        max_portfolio_risk_pct=float(s.get("max_portfolio_risk_pct", 0.09)),
-        take_profit_pct=float(s.get("take_profit_pct", 0.08)),
-        stop_loss_pct=float(s.get("stop_loss_pct", 0.04)),
+        max_portfolio_risk_pct=(
+            0.15 if pelosi_only else float(s.get("max_portfolio_risk_pct", 0.09))
+        ),
+        take_profit_pct=9.0 if pelosi_only else float(s.get("take_profit_pct", 0.08)),
+        stop_loss_pct=0.12 if pelosi_only else float(s.get("stop_loss_pct", 0.04)),
         daily_loss_limit_pct=float(s.get("daily_loss_limit_pct", 0.05)),
-        max_hold_days=int(s.get("max_hold_days", 8)),
+        max_hold_days=400 if pelosi_only else int(s.get("max_hold_days", 8)),
         slippage_pct=float(s.get("slippage_pct", 0.001)),
     )
+    return cfg_out
 
 
 def strategy_from_config(
@@ -454,6 +494,7 @@ def strategy_from_config(
         modes = selected_strategies(cfg)
     name = "ensemble" if len(modes) > 1 else modes[0]
     aggressive = len(modes) == 1 and modes[0] == "midas_aggressive"
+    pelosi_only = bool(modes) and all(m == "pelosi" for m in modes)
     return StrategyConfig(
         name=name,
         ensemble_modes=modes if len(modes) > 1 else [],
@@ -478,10 +519,10 @@ def strategy_from_config(
         iv_rank_min=float(s.get("iv_rank_min", 50)),
         sell_delta=float(s.get("sell_delta", 0.20)),
         wing_delta=float(s.get("wing_delta", 0.10)),
-        dte_target=s["dte_target"],
+        dte_target=max(int(s["dte_target"]), 60) if pelosi_only else s["dte_target"],
         long_delta=s["long_delta"],
         short_delta=s["short_delta"],
-        max_positions=s["max_positions"],
+        max_positions=5 if pelosi_only else s["max_positions"],
         risk_per_trade_pct=(
             max(float(s["risk_per_trade_pct"]), 0.10) if aggressive else s["risk_per_trade_pct"]
         ),
@@ -508,7 +549,7 @@ def run_cycle() -> dict:
     try:
         if method == "day":
             snap = run_day_paper_once(
-                symbols=selected_universe(cfg),
+                symbols=book_for_modes(cfg, selected_strategies(cfg, method="day")),
                 starting_capital=float(cfg["starting_capital"]),
                 day_cfg=day_config_from_config(cfg),
                 state_file=str(state_path),
@@ -518,7 +559,7 @@ def run_cycle() -> dict:
             )
         else:
             snap = run_paper_once(
-                symbols=selected_universe(cfg),
+                symbols=book_for_modes(cfg, selected_strategies(cfg, method="options")),
                 starting_capital=float(cfg["starting_capital"]),
                 strategy_cfg=strategy_from_config(cfg),
                 state_file=str(state_path),
@@ -565,6 +606,10 @@ async def lifespan(_app: FastAPI):
         save_selected_method("day")
         save_selected_strategies(list(DEFAULT_DAY_ENSEMBLE), method="day")
         save_selected_universe(UNIVERSE_PRESETS["rocket"])
+    except Exception:
+        pass
+    try:
+        fetch_pelosi_trades()
     except Exception:
         pass
     seed_from_backtest_csv(
@@ -806,7 +851,7 @@ async def api_status():
                 "strategy_choices": [{"id": k, "label": v} for k, v in choices],
                 "options_choices": [{"id": k, "label": v} for k, v in STRATEGY_CHOICES],
                 "day_choices": [{"id": k, "label": v} for k, v in DAY_STRATEGY_CHOICES],
-                "universe": selected_universe(cfg),
+                "universe": book_for_modes(cfg, selected_strategies(cfg, method=method)),
                 "universe_presets": [
                     {
                         "id": key,
@@ -816,8 +861,9 @@ async def api_status():
                             "indexes": "Indexes",
                             "defense_power": "Defense Power",
                             "rocket": "Rocket (+103%)",
+                            "pelosi": "Pelosi filings",
                         }.get(key, key.replace("_", " ").title()),
-                        "symbols": syms,
+                        "symbols": pelosi_book() if key == "pelosi" else syms,
                     }
                     for key, syms in UNIVERSE_PRESETS.items()
                 ],
@@ -863,7 +909,10 @@ async def api_cycle():
 def _fetch_universe_metrics() -> list[dict[str, Any]]:
     cfg = load_config()
     strat = strategy_from_config(cfg)
-    panel, *_ = latest_market(selected_universe(cfg), max(strat.min_history_bars(), 280))
+    panel, *_ = latest_market(
+        book_for_modes(cfg, selected_strategies(cfg)),
+        max(strat.min_history_bars(), 280),
+    )
     if panel.empty:
         return []
     return universe_dashboard(
@@ -909,7 +958,9 @@ async def api_universe_set(body: UniverseRequest):
                     {"ok": False, "error": f"Unknown preset: {body.preset}"},
                     status_code=400,
                 )
-            symbols = save_selected_universe(UNIVERSE_PRESETS[key])
+            symbols = save_selected_universe(
+                pelosi_book() if key == "pelosi" else UNIVERSE_PRESETS[key]
+            )
         else:
             symbols = save_selected_universe(body.symbols)
         return JSONResponse({"ok": True, "symbols": symbols})
@@ -963,7 +1014,7 @@ def _run_compare_job(
             modes = [k for k, _ in STRATEGY_CHOICES]
         base_cfg = strategy_from_config(cfg, overrides=[modes[0]])
         compare_fn = run_compare_backtests
-    tickers = normalize_symbols(symbols) if symbols else selected_universe(cfg)
+    tickers = book_for_modes(cfg, modes, requested=normalize_symbols(symbols) if symbols else None)
     if len(tickers) < 2:
         raise ValueError("Select at least 2 tickers")
     comparisons = compare_fn(
@@ -978,6 +1029,7 @@ def _run_compare_job(
     winner = comparisons[0] if comparisons else None
     if winner:
         save_selected_strategies([winner["id"]], method=method)
+        apply_mode_universe([winner["id"]], method, force_day_rocket=False)
 
     out_dir = ARTIFACTS_DIR
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -1068,11 +1120,13 @@ def _run_backtest_job(
             save_selected_strategies(modes, method="day")
         day_cfg = day_config_from_config(cfg, overrides=modes or None, override=strategy)
         active = day_cfg.active_modes()
-        tickers = normalize_symbols(symbols) if symbols else selected_universe(cfg)
+        tickers = book_for_modes(cfg, modes or None, requested=normalize_symbols(symbols) if symbols else None)
         if len(tickers) < 2:
             raise ValueError("Select at least 2 tickers")
         if symbols:
             save_selected_universe(tickers)
+        elif modes:
+            apply_mode_universe(modes, "day")
         result = run_day_backtest(
             symbols=tickers,
             start=start_s,
@@ -1091,11 +1145,13 @@ def _run_backtest_job(
                 modes = normalize_modes([strategy])
         if modes:
             save_selected_strategies(modes, method="options")
-        tickers = normalize_symbols(symbols) if symbols else selected_universe(cfg)
+        tickers = book_for_modes(cfg, modes or None, requested=normalize_symbols(symbols) if symbols else None)
         if len(tickers) < 2:
             raise ValueError("Select at least 2 tickers")
         if symbols:
             save_selected_universe(tickers)
+        elif modes:
+            apply_mode_universe(modes, "options")
         strat_cfg = strategy_from_config(cfg, overrides=modes or None, override=strategy)
         active = strat_cfg.active_modes()
         result = run_backtest(
@@ -1150,6 +1206,35 @@ def _run_backtest_job(
     return payload
 
 
+@app.get("/api/pelosi")
+async def api_pelosi():
+    """Public STOCK Act disclosures used by the Pelosi copy-trade models."""
+    try:
+        payload = await asyncio.to_thread(fetch_pelosi_trades)
+        trades = list(payload.get("trades") or [])
+        return JSONResponse(
+            {
+                "ok": bool(trades),
+                "member": payload.get("member"),
+                "bioguide": payload.get("bioguide"),
+                "sources": payload.get("sources"),
+                "fetched_at": payload.get("fetched_at"),
+                "stale": bool(payload.get("stale")),
+                "errors": payload.get("errors") or [],
+                "count": len(trades),
+                "tickers": payload.get("tickers") or pelosi_book(),
+                "trades": trades[:40],
+                "note": (
+                    "Copy on disclosure/filing date, not the trade date. "
+                    "STOCK Act filings can lag 30–45 days. Amounts are ranges. "
+                    "Spouse/joint activity is included. Official source: House Clerk PTRs."
+                ),
+            }
+        )
+    except Exception as exc:  # noqa: BLE001
+        return JSONResponse({"ok": False, "error": str(exc), "trades": []}, status_code=500)
+
+
 @app.get("/api/backtest")
 async def api_backtest_get():
     cached = load_json(BACKTEST_CACHE, default=None)
@@ -1172,10 +1257,8 @@ async def api_method_set(body: MethodRequest):
         else:
             modes = list(DEFAULT_DAY_ENSEMBLE if method == "day" else DEFAULT_ENSEMBLE)
         save_selected_strategies(modes, method=method)
-        symbols = selected_universe()
-        # Day rocket swing momentum (~+103% on 2026) needs the high-beta book.
-        if method == "day":
-            symbols = save_selected_universe(UNIVERSE_PRESETS["rocket"])
+        active = selected_strategies(method=method)
+        symbols = apply_mode_universe(active, method, force_day_rocket=method == "day")
         return JSONResponse(
             {
                 "ok": True,

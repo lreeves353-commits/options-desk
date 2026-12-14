@@ -1,0 +1,398 @@
+"""Nancy Pelosi STOCK Act disclosures for copy-trading.
+
+Quiver Quant is a JS dashboard with no public JSON. Prefer:
+1. Capitol Stock Watch — parsed from House Clerk PTRs, includes filing URLs
+2. Tracefour — free JSON history with official clerk PDF links
+3. Cache on disk so Render cycles do not hammer the feeds
+"""
+
+from __future__ import annotations
+
+import csv
+import io
+import json
+import ssl
+import subprocess
+import threading
+import urllib.error
+import urllib.request
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+ROOT = Path(__file__).resolve().parent.parent
+DATA_DIR = ROOT / "data"
+CACHE_FILE = DATA_DIR / "pelosi_trades.json"
+SEED_FILE = Path(__file__).resolve().parent / "pelosi_seed.json"
+CACHE_TTL = timedelta(hours=6)
+
+CSW_CSV = "https://www.capitolstockwatch.com/data/open-data/congress_trades_latest.csv"
+TRACEFOUR = "https://tracefour.com/v1/congress/nancy-pelosi"
+HOUSE_CLERK = "https://disclosures-clerk.house.gov/"
+
+_lock = threading.Lock()
+_mem: dict[str, Any] | None = None
+
+_UA = "options-desk/1.0 (paper copy of public STOCK Act filings)"
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _get(url: str, timeout: int = 25) -> bytes:
+    req = urllib.request.Request(url, headers={"User-Agent": _UA, "Accept": "*/*"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.read()
+    except Exception as first:
+        # Local Python often fails CA verify; curl uses the system trust store.
+        try:
+            ctx = ssl._create_unverified_context()
+            with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
+                return resp.read()
+        except Exception:
+            pass
+        try:
+            out = subprocess.check_output(
+                ["curl", "-fsSL", "-A", _UA, "--max-time", str(timeout), url],
+                stderr=subprocess.STDOUT,
+            )
+        except Exception as curl_exc:
+            raise first from curl_exc
+        if not out:
+            raise first
+        return out
+
+
+def _parse_date(raw: str | None) -> date | None:
+    if not raw:
+        return None
+    text = str(raw).strip()[:10]
+    try:
+        return date.fromisoformat(text)
+    except ValueError:
+        return None
+
+
+def _norm_ticker(raw: Any) -> str:
+    ticker = str(raw or "").strip().upper()
+    if ticker in {"", "N/A", "NA", "NONE", "--"}:
+        return ""
+    return "".join(ch for ch in ticker if ch.isalnum() or ch in ".-")[:12]
+
+
+def _is_buy(kind: str) -> bool:
+    k = kind.lower()
+    return "purchase" in k or k in {"buy", "p"}
+
+
+def _is_sell(kind: str) -> bool:
+    k = kind.lower()
+    return "sale" in k or "sell" in k or k in {"s"}
+
+
+def _row(
+    *,
+    ticker: str,
+    transaction_date: str,
+    disclosure_date: str,
+    kind: str,
+    asset: str,
+    amount: str,
+    amount_min: float | None,
+    amount_max: float | None,
+    owner: str,
+    source: str,
+    source_link: str,
+) -> dict[str, Any] | None:
+    ticker = _norm_ticker(ticker)
+    traded = _parse_date(transaction_date)
+    filed = _parse_date(disclosure_date) or traded
+    if not ticker or not traded or not filed:
+        return None
+    if _is_buy(kind):
+        side = "buy"
+    elif _is_sell(kind):
+        side = "sell"
+    else:
+        side = "other"
+    mid = None
+    if amount_min is not None and amount_max is not None:
+        mid = (float(amount_min) + float(amount_max)) / 2.0
+    elif amount_min is not None:
+        mid = float(amount_min)
+    return {
+        "ticker": ticker,
+        "transaction_date": traded.isoformat(),
+        "disclosure_date": filed.isoformat(),
+        "side": side,
+        "kind": kind,
+        "asset": asset,
+        "amount": amount,
+        "amount_min": amount_min,
+        "amount_max": amount_max,
+        "amount_mid": mid,
+        "owner": owner or "",
+        "source": source,
+        "source_link": source_link,
+    }
+
+
+def _from_csw_csv(raw: bytes) -> list[dict[str, Any]]:
+    text = raw.decode("utf-8", errors="replace")
+    rows: list[dict[str, Any]] = []
+    for rec in csv.DictReader(io.StringIO(text)):
+        if "pelosi" not in str(rec.get("filer_name") or "").lower():
+            continue
+        item = _row(
+            ticker=rec.get("ticker") or "",
+            transaction_date=rec.get("transaction_date") or "",
+            disclosure_date=rec.get("filing_date") or "",
+            kind=str(rec.get("transaction_type") or ""),
+            asset=str(rec.get("security_type") or rec.get("asset_name") or ""),
+            amount=str(rec.get("amount_range") or ""),
+            amount_min=_to_float(rec.get("amount_min_usd")),
+            amount_max=_to_float(rec.get("amount_max_usd")),
+            owner="",
+            source="house_clerk_via_capitolstockwatch",
+            source_link=str(rec.get("filing_url") or HOUSE_CLERK),
+        )
+        if item:
+            rows.append(item)
+    return rows
+
+
+def _from_tracefour(raw: bytes) -> list[dict[str, Any]]:
+    payload = json.loads(raw.decode("utf-8"))
+    trades = ((payload.get("data") or {}).get("trades")) or []
+    rows: list[dict[str, Any]] = []
+    for rec in trades:
+        item = _row(
+            ticker=rec.get("ticker") or "",
+            transaction_date=rec.get("transactionDate") or "",
+            disclosure_date=rec.get("disclosureDate") or "",
+            kind=str(rec.get("type") or ""),
+            asset=str(rec.get("assetType") or rec.get("assetDescription") or ""),
+            amount=str(rec.get("amountLabel") or ""),
+            amount_min=_to_float(rec.get("amountMin")),
+            amount_max=_to_float(rec.get("amountMax")),
+            owner=str(rec.get("owner") or ""),
+            source="house_clerk_via_tracefour",
+            source_link=str(rec.get("sourceLink") or HOUSE_CLERK),
+        )
+        if item:
+            rows.append(item)
+    return rows
+
+
+def _to_float(raw: Any) -> float | None:
+    if raw is None or raw == "":
+        return None
+    try:
+        return float(raw)
+    except (TypeError, ValueError):
+        return None
+
+
+def _merge(primary: list[dict[str, Any]], extra: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    seen: set[tuple[str, str, str, str]] = set()
+    out: list[dict[str, Any]] = []
+    for row in primary + extra:
+        key = (
+            row["ticker"],
+            row["transaction_date"],
+            row["side"],
+            row.get("amount") or "",
+        )
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(row)
+    out.sort(key=lambda r: (r["disclosure_date"], r["transaction_date"]), reverse=True)
+    return out
+
+
+def _load_cache() -> dict[str, Any] | None:
+    if not CACHE_FILE.exists():
+        return None
+    try:
+        payload = json.loads(CACHE_FILE.read_text())
+    except (json.JSONDecodeError, OSError):
+        return None
+    fetched = payload.get("fetched_at")
+    try:
+        ts = datetime.fromisoformat(str(fetched))
+        if ts.tzinfo is None:
+            ts = ts.replace(tzinfo=timezone.utc)
+        if _now() - ts > CACHE_TTL:
+            return None
+    except ValueError:
+        return None
+    return payload
+
+
+def _save_cache(payload: dict[str, Any]) -> None:
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    CACHE_FILE.write_text(json.dumps(payload, indent=2))
+
+
+def fetch_pelosi_trades(*, force: bool = False) -> dict[str, Any]:
+    global _mem
+    with _lock:
+        if not force and _mem is not None:
+            fetched = _mem.get("fetched_at")
+            try:
+                ts = datetime.fromisoformat(str(fetched))
+                if ts.tzinfo is None:
+                    ts = ts.replace(tzinfo=timezone.utc)
+                if _now() - ts <= CACHE_TTL:
+                    return _mem
+            except ValueError:
+                pass
+        if not force:
+            cached = _load_cache()
+            if cached:
+                _mem = cached
+                return cached
+
+        errors: list[str] = []
+        csw: list[dict[str, Any]] = []
+        tf: list[dict[str, Any]] = []
+        try:
+            csw = _from_csw_csv(_get(CSW_CSV))
+        except Exception as exc:  # noqa: BLE001 — keep the other feed alive
+            errors.append(f"capitolstockwatch: {exc}")
+        try:
+            tf = _from_tracefour(_get(TRACEFOUR))
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"tracefour: {exc}")
+
+        # Capitol Stock Watch is closer to the clerk CSV; Tracefour fills history.
+        trades = _merge(csw, tf)
+        payload = {
+            "ok": bool(trades),
+            "member": "Nancy Pelosi",
+            "bioguide": "P000197",
+            "sources": {
+                "primary": "U.S. House Clerk PTRs",
+                "feeds": [
+                    {
+                        "name": "Capitol Stock Watch",
+                        "url": CSW_CSV,
+                        "note": "Parsed House Clerk periodic transaction reports",
+                    },
+                    {
+                        "name": "Tracefour",
+                        "url": TRACEFOUR,
+                        "note": "Free STOCK Act JSON with clerk PDF links",
+                    },
+                    {
+                        "name": "House Clerk",
+                        "url": HOUSE_CLERK,
+                        "note": "Official filings (source of truth)",
+                    },
+                ],
+                "skipped": "Quiver Quant is JS-only and has no public JSON feed",
+            },
+            "fetched_at": _now().isoformat(),
+            "errors": errors,
+            "count": len(trades),
+            "trades": trades,
+            "tickers": pelosi_tickers(trades),
+        }
+        if trades:
+            _save_cache(payload)
+            _mem = payload
+            return payload
+        # Last resort: stale cache even if TTL expired, then the bundled seed.
+        for fallback in (CACHE_FILE, SEED_FILE):
+            if not fallback.exists():
+                continue
+            try:
+                stale = json.loads(fallback.read_text())
+            except (json.JSONDecodeError, OSError):
+                continue
+            if stale.get("trades"):
+                stale["stale"] = True
+                stale["errors"] = errors
+                _mem = stale
+                return stale
+        _mem = payload
+        return payload
+
+
+def pelosi_tickers(trades: list[dict[str, Any]] | None = None) -> list[str]:
+    rows = trades if trades is not None else fetch_pelosi_trades().get("trades") or []
+    out: list[str] = []
+    seen: set[str] = set()
+    for row in rows:
+        ticker = _norm_ticker(row.get("ticker"))
+        if not ticker or ticker in seen:
+            continue
+        seen.add(ticker)
+        out.append(ticker)
+        if len(out) >= 24:
+            break
+    if len(out) < 2:
+        out = ["NVDA", "AAPL", "GOOGL", "AMZN", "MSFT"]
+    return out
+
+
+def _asof_date(asof: Any) -> date:
+    if isinstance(asof, date) and not isinstance(asof, datetime):
+        return asof
+    if hasattr(asof, "date"):
+        return asof.date()
+    parsed = _parse_date(str(asof))
+    return parsed or date.today()
+
+
+def disclosed_buys(asof: Any, trades: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
+    """Purchases the public could copy on `asof` (disclosure date, no look-ahead)."""
+    day = _asof_date(asof)
+    rows = trades if trades is not None else fetch_pelosi_trades().get("trades") or []
+    # Latest disclosed sale per ticker, used to drop stale buys.
+    last_sell: dict[str, date] = {}
+    for row in rows:
+        if row.get("side") != "sell":
+            continue
+        filed = _parse_date(row.get("disclosure_date"))
+        if not filed or filed > day:
+            continue
+        ticker = row["ticker"]
+        prev = last_sell.get(ticker)
+        if prev is None or filed > prev:
+            last_sell[ticker] = filed
+
+    best: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        if row.get("side") != "buy":
+            continue
+        filed = _parse_date(row.get("disclosure_date"))
+        if not filed or filed > day:
+            continue
+        ticker = row["ticker"]
+        sold = last_sell.get(ticker)
+        if sold and sold >= filed:
+            continue
+        prev = best.get(ticker)
+        if prev is None or filed > _parse_date(prev["disclosure_date"]):  # type: ignore[operator]
+            best[ticker] = row
+    out = list(best.values())
+    out.sort(key=lambda r: float(r.get("amount_mid") or 0.0), reverse=True)
+    return out
+
+
+def disclosed_sale_after(ticker: str, opened_on: date, asof: date) -> bool:
+    ticker = _norm_ticker(ticker)
+    rows = fetch_pelosi_trades().get("trades") or []
+    for row in rows:
+        if row.get("ticker") != ticker or row.get("side") != "sell":
+            continue
+        filed = _parse_date(row.get("disclosure_date"))
+        if not filed:
+            continue
+        if opened_on <= filed <= asof:
+            return True
+    return False

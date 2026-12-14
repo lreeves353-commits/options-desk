@@ -327,8 +327,28 @@ function renderStrategyPicks(choices, selected) {
   box.querySelectorAll("input").forEach((el) => {
     el.addEventListener("change", () => {
       el.closest("label")?.classList.toggle("on", el.checked);
+      persistDeskSelection();
     });
   });
+}
+
+async function persistDeskSelection() {
+  const strategies = selectedStrategyIds();
+  if (!strategies.length) return;
+  try {
+    const res = await fetch("/api/method", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ method: selectedMethod(), strategies }),
+    });
+    const data = await res.json();
+    if (res.ok && data.ok && Array.isArray(data.symbols) && data.symbols.length) {
+      renderUniverseChips(data.symbols);
+      universeDirty = false;
+    }
+  } catch {
+    /* keep local checks; next method switch or sim will retry */
+  }
 }
 
 function setUniverseStatus(msg) {
@@ -537,6 +557,63 @@ function renderMetrics(rows) {
   }
 }
 
+function escapeHtml(value) {
+  return String(value ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function renderPelosi(payload) {
+  const body = document.getElementById("pelosi-body");
+  const status = document.getElementById("pelosi-status");
+  if (!body) return;
+  const trades = Array.isArray(payload?.trades) ? payload.trades : [];
+  if (status) {
+    const feeds = (payload?.sources?.feeds || []).map((f) => f.name).filter(Boolean).join(" + ");
+    const stamp = payload?.fetched_at ? new Date(payload.fetched_at).toLocaleString() : "—";
+    status.textContent = payload?.ok
+      ? `${payload.count || trades.length} filings · ${feeds || "House Clerk"} · updated ${stamp}. ${payload.note || ""}`
+      : payload?.error || "Could not load Pelosi disclosures";
+  }
+  if (!trades.length) {
+    body.innerHTML = `<tr><td colspan="7" class="empty">No Pelosi disclosures loaded</td></tr>`;
+    return;
+  }
+  body.innerHTML = trades
+    .map((t) => {
+      const href = String(t.source_link || "");
+      const safeHref = href.startsWith("https://disclosures-clerk.house.gov/")
+        ? href
+        : "";
+      const link = safeHref
+        ? `<a href="${escapeHtml(safeHref)}" target="_blank" rel="noopener noreferrer">PTR</a>`
+        : "—";
+      const sideClass = t.side === "buy" ? "gain" : t.side === "sell" ? "loss" : "";
+      return `<tr>
+        <td>${escapeHtml(t.disclosure_date || "—")}</td>
+        <td>${escapeHtml(t.transaction_date || "—")}</td>
+        <td>${escapeHtml(t.ticker || "—")}</td>
+        <td class="${sideClass}">${escapeHtml(t.kind || t.side || "—")}</td>
+        <td>${escapeHtml(t.asset || "—")}</td>
+        <td>${escapeHtml(t.amount || "—")}</td>
+        <td>${link}</td>
+      </tr>`;
+    })
+    .join("");
+}
+
+async function loadPelosi() {
+  try {
+    const res = await fetch("/api/pelosi");
+    const data = await res.json();
+    renderPelosi(data);
+  } catch (err) {
+    renderPelosi({ ok: false, error: String(err), trades: [] });
+  }
+}
+
 async function loadMetrics() {
   const btn = document.getElementById("refresh-metrics");
   const status = document.getElementById("metrics-status");
@@ -675,6 +752,7 @@ async function refresh() {
   renderClosed(data.closed_positions || []);
   renderFacts(data);
   syncUniverseFromBot(bot);
+  loadPelosi();
 
   const choices =
     Array.isArray(bot.strategy_choices) && bot.strategy_choices.length
@@ -991,8 +1069,9 @@ async function switchTradeMethod(method) {
   methodSwitching = true;
   setTradeMethod(next, { silent: true });
   const choices = next === "day" ? dayChoices : optionsChoices;
-  const selected = choices.map((c) => c.id);
-  if (choices.length) renderStrategyPicks(choices, selected.slice(0, Math.min(5, selected.length)));
+  const selected =
+    next === "day" ? ["day_swing_momentum"] : ["midas", "bear_market", "mean_reversion"];
+  if (choices.length) renderStrategyPicks(choices, selected);
   const status = document.getElementById("sim-status");
   try {
     const res = await fetch("/api/method", {
@@ -1086,4 +1165,5 @@ refreshAuth();
 refresh();
 loadLastSim();
 loadMetrics();
+loadPelosi();
 setInterval(refresh, 15000);

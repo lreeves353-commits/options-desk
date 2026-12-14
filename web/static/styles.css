@@ -195,6 +195,12 @@ main {
 
 .table-wrap { overflow-x: auto; }
 
+#pelosi-panel a {
+  color: var(--accent);
+  font-family: var(--font-mono);
+  font-size: 0.8rem;
+}
+
 table {
   width: 100%;
   border-collapse: collapse;

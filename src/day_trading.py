@@ -19,6 +19,7 @@ from .signals import (
 )
 
 DAY_STRATEGY_CHOICES = (
+    ("day_pelosi", "Nancy Pelosi copy (House Clerk disclosures)"),
     ("day_swing_momentum", "Swing momentum long-only (+103% rocket)"),
     ("day_swing_trend", "Swing trend long-only (+16%)"),
     ("day_orb", "Opening range breakout (selective)"),
@@ -494,6 +495,31 @@ class DayTrader:
     ) -> list[DaySignal]:
         signals: list[DaySignal] = []
 
+        if mode == "day_pelosi":
+            from .congress_trades import disclosed_buys
+
+            for row in disclosed_buys(asof):
+                symbol = str(row.get("ticker") or "")
+                if not symbol or symbol in held or symbol not in panel.columns:
+                    continue
+                spot = float(panel.loc[asof, symbol])
+                if spot <= 0:
+                    continue
+                score = float(row.get("amount_mid") or 25_000.0) / 1_000_000.0
+                if "option" in str(row.get("asset") or "").lower():
+                    score *= 1.25
+                signals.append(
+                    DaySignal(
+                        underlying=symbol,
+                        side="long",
+                        score=max(score, 0.05),
+                        entry_price=self._slip(spot, "long", True),
+                        source=mode,
+                    )
+                )
+            signals.sort(key=lambda s: s.score, reverse=True)
+            return signals
+
         if mode == "day_pairs":
             triples = pairs_signals(
                 panel, asof, held, self.cfg.pairs_lookback, self.cfg.pairs_min_spread
@@ -677,7 +703,15 @@ class DayTrader:
 
         held_days = (asof - pos.opened_on).days
         reason = ""
-        if pnl_pct >= self.cfg.take_profit_pct:
+        if pos.source == "day_pelosi":
+            from .congress_trades import disclosed_sale_after
+
+            # Copy-trade on filing date; exit when her sale is public.
+            if disclosed_sale_after(pos.underlying, pos.opened_on, asof):
+                reason = "pelosi_sale"
+            elif pnl_pct <= -max(self.cfg.stop_loss_pct, 0.12):
+                reason = "stop_loss"
+        elif pnl_pct >= self.cfg.take_profit_pct:
             reason = "take_profit"
         elif pnl_pct <= -self.cfg.stop_loss_pct:
             reason = "stop_loss"

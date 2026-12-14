@@ -24,6 +24,7 @@ from .signals import (
 )
 
 STRATEGY_CHOICES = (
+    ("pelosi", "Nancy Pelosi copy (House Clerk call spreads)"),
     ("midas_aggressive", "MIDAS levered — 2× size / same signals"),
     ("midas", "MIDAS call + put spreads (+31%)"),
     ("bear_market", "Bear market model (+2%)"),
@@ -189,6 +190,8 @@ class StrategyConfig:
             return 260
         if mode in {"midas", "midas_aggressive"}:
             return self.midas_lookback + 5
+        if mode == "pelosi":
+            return 40
         return self.lookback_days + 5
 
     def is_aggressive(self) -> bool:
@@ -299,7 +302,10 @@ class MomentumBullCallSpread:
         """Return (long_delta, short_delta, dte) for the active mode."""
         # Levered MIDAS uses the same defined-risk structure as baseline MIDAS;
         # aggression is applied in risk budgets / position counts only.
-        return self.cfg.long_delta, self.cfg.short_delta, self.cfg.dte_target
+        dte = self.cfg.dte_target
+        if (self.cfg.name or "").lower() == "pelosi":
+            dte = max(dte, 60)
+        return self.cfg.long_delta, self.cfg.short_delta, dte
 
     def _build_debit_spread(
         self,
@@ -452,6 +458,9 @@ class MomentumBullCallSpread:
     ) -> list[Signal]:
         signals: list[Signal] = []
 
+        if mode == "pelosi":
+            return self._pelosi_signals(panel, asof, held)
+
         if mode in _CROSS_MODES:
             if mode == "pairs":
                 triples = [
@@ -509,6 +518,34 @@ class MomentumBullCallSpread:
                     signals.append(sig)
                     break
 
+        signals.sort(key=lambda s: s.momentum, reverse=True)
+        return signals
+
+    def _pelosi_signals(
+        self,
+        panel: pd.DataFrame,
+        asof: pd.Timestamp,
+        held: set[str],
+    ) -> list[Signal]:
+        from .congress_trades import disclosed_buys
+
+        signals: list[Signal] = []
+        for row in disclosed_buys(asof):
+            symbol = str(row.get("ticker") or "")
+            if not symbol or symbol in held or symbol not in panel.columns:
+                continue
+            spot = float(panel.loc[asof, symbol])
+            if not (spot > 0):
+                continue
+            sigma = self._sigma_for(panel[symbol], asof)
+            score = float(row.get("amount_mid") or 25_000.0) / 1_000_000.0
+            if "option" in str(row.get("asset") or "").lower():
+                score *= 1.25
+            sig = self._build_debit_spread(symbol, spot, "call", max(score, 0.05), sigma)
+            if sig is None:
+                continue
+            sig.source = "pelosi"
+            signals.append(sig)
         signals.sort(key=lambda s: s.momentum, reverse=True)
         return signals
 
@@ -671,7 +708,16 @@ class MomentumBullCallSpread:
             pnl_pct = (mark - pos.debit_paid) / pos.debit_paid
 
         reason = ""
-        if pnl_pct >= self.cfg.take_profit_pct:
+        if pos.source == "pelosi":
+            from .congress_trades import disclosed_sale_after
+
+            if disclosed_sale_after(pos.underlying, pos.opened_on, asof):
+                reason = "pelosi_sale"
+            elif pnl_pct <= -self.cfg.stop_loss_pct:
+                reason = "stop_loss"
+            elif dte <= self.cfg.min_dte_to_hold:
+                reason = "time_exit"
+        elif pnl_pct >= self.cfg.take_profit_pct:
             reason = "take_profit"
         elif pnl_pct <= -self.cfg.stop_loss_pct:
             reason = "stop_loss"
