@@ -21,6 +21,8 @@ let methodSwitching = false;
 let currentUser = null;
 let pelosiTickers = [];
 let pelosiSelecting = false;
+let deskSelectionBusy = false;
+let selectionEpoch = 0;
 
 function setAccountUi(user) {
   currentUser = user;
@@ -366,6 +368,8 @@ function applyPelosiBookNow() {
 async function persistDeskSelection() {
   const strategies = selectedStrategyIds();
   if (!strategies.length) return;
+  const epoch = ++selectionEpoch;
+  deskSelectionBusy = true;
   pelosiSelecting = pelosiSelected();
   try {
     const res = await fetch("/api/method", {
@@ -374,20 +378,29 @@ async function persistDeskSelection() {
       body: JSON.stringify({ method: selectedMethod(), strategies }),
     });
     const data = await res.json();
-    if (res.ok && data.ok && Array.isArray(data.symbols) && data.symbols.length) {
-      renderUniverseChips(data.symbols);
-      universeDirty = false;
-      if (pelosiSelected()) {
-        pelosiTickers = data.symbols;
-        setUniverseStatus(`Pelosi stocks selected automatically · ${data.symbols.length} tickers`);
-      } else {
-        setUniverseStatus(`${data.symbols.length} tickers active`);
+    if (epoch !== selectionEpoch) return;
+    if (res.ok && data.ok) {
+      if (Array.isArray(data.strategies) && data.strategies.length) {
+        setStrategyChecks(data.strategies);
+      }
+      if (Array.isArray(data.symbols) && data.symbols.length) {
+        renderUniverseChips(data.symbols);
+        universeDirty = false;
+        if (pelosiSelected()) {
+          pelosiTickers = data.symbols;
+          setUniverseStatus(`Pelosi stocks selected automatically · ${data.symbols.length} tickers`);
+        } else {
+          setUniverseStatus(`${data.symbols.length} tickers active`);
+        }
       }
     }
   } catch {
     /* keep local checks; next method switch or sim will retry */
   } finally {
-    pelosiSelecting = false;
+    if (epoch === selectionEpoch) {
+      pelosiSelecting = false;
+      deskSelectionBusy = false;
+    }
   }
 }
 
@@ -732,6 +745,7 @@ function renderFacts(data) {
 }
 
 async function refresh() {
+  const epoch = selectionEpoch;
   const res = await fetch("/api/status");
   const data = await res.json();
   const a = data.account;
@@ -805,7 +819,8 @@ async function refresh() {
         ? dayChoices
         : optionsChoices;
   const picks = document.getElementById("strategy-picks");
-  if (picks && choices.length) {
+  const holdSelection = deskSelectionBusy || methodSwitching || epoch !== selectionEpoch;
+  if (picks && choices.length && !holdSelection) {
     const needBuild =
       picks.children.length !== choices.length ||
       [...picks.querySelectorAll("input")].some((el, i) => el.value !== choices[i]?.id);
@@ -912,6 +927,9 @@ function renderSimMetrics(payload) {
     ? payload.strategies
     : [payload.strategy || "momentum"];
   // Rebuild labels so return % appears on the model chips.
+  // Last-sim models must not uncheck the live desk selection. An options
+  // compare such as pelosi/midas does not match day_pelosi, which was
+  // clearing every day checkbox including Nancy Pelosi copy.
   const choiceSource =
     currentMethod === "day"
       ? dayChoices.length
@@ -926,12 +944,10 @@ function renderSimMetrics(payload) {
             id: el.value,
             label: el.parentElement?.innerText || el.value,
           }));
-  if (choiceSource.length) {
-    renderStrategyPicks(choiceSource, isCompare ? modes : modes);
-  } else if (!isCompare) {
-    setStrategyChecks(modes);
-  } else {
-    setStrategyChecks(modes);
+  const allowed = new Set(choiceSource.map((c) => c.id));
+  const liveSelected = selectedStrategyIds().filter((id) => allowed.has(id));
+  if (choiceSource.length && liveSelected.length) {
+    renderStrategyPicks(choiceSource, liveSelected);
   }
 
   let stratLabel;

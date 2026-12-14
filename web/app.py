@@ -607,11 +607,15 @@ async def paper_loop(poll_seconds: int) -> None:
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     cfg = load_config()
-    # Migrate onto the proven 2026 rocket day desk (~+103%).
+    # Seed the proven 2026 rocket day desk only when nothing is saved yet.
+    # Overwriting on every boot was deselecting Nancy Pelosi copy after restarts.
     try:
-        save_selected_method("day")
-        save_selected_strategies(list(DEFAULT_DAY_ENSEMBLE), method="day")
-        save_selected_universe(UNIVERSE_PRESETS["rocket"])
+        saved = load_json(STRATEGY_FILE, default={}) or {}
+        has_saved = bool(saved.get("day_strategies") or saved.get("strategies") or saved.get("method"))
+        if not has_saved:
+            save_selected_method("day")
+            save_selected_strategies(list(DEFAULT_DAY_ENSEMBLE), method="day")
+            save_selected_universe(UNIVERSE_PRESETS["rocket"])
     except Exception:
         pass
     try:
